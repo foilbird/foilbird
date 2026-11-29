@@ -102,6 +102,22 @@ mod tests {
         tracing::info!("config applied");
     }
 
+    /// Audit values are recorded as `?v`: quoted and escaped (Rust Debug), so a value with a line feed, `<N>`, quotes or `=`
+    /// stays inside its one line and its one field. The raw Display form (`%v`) of the same value gives a second line.
+    #[test]
+    fn audit_values_are_quoted_and_escaped_on_one_line() {
+        let evil = "x\n<4> WARN audit cn=x";
+        let out = capture(true, || tracing::warn!(target: "audit", caller_cn = ?"probe", reason = ?evil, "reboot"));
+        assert_eq!(out.lines().count(), 1, "{out}");
+        assert!(out.starts_with("<4>") && out.contains(r#"caller_cn="probe""#), "{out}");
+        assert!(out.contains(r#"reason="x\n<4> WARN audit cn=x""#), "{out}");
+        let q = capture(true, || tracing::warn!(target: "audit", reason = ?"a \"b\" c=d\r\t", "reboot"));
+        assert!(q.contains(r#"reason="a \"b\" c=d\r\t""#), "{q}");
+        let raw = capture(true, || tracing::warn!(target: "audit", reason = %evil, "reboot"));
+        assert_eq!(raw.lines().count(), 2, "{raw}");
+        assert!(raw.lines().nth(1).unwrap().starts_with("<4> WARN audit cn=x"), "{raw}");
+    }
+
     #[test]
     fn levels_map_to_syslog_priorities() {
         assert_eq!(

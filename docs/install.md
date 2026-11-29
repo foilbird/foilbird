@@ -96,7 +96,44 @@ Check it:
 
 ```sh
 foilctl --addr https://127.0.0.1:7443 --server-name <SAN> --tls-dir pki/reader health
-foilctl --addr https://127.0.0.1:7443 --server-name <SAN> --tls-dir pki/reader info   # Secure Boot, TPM, var_protection
+foilctl --addr https://127.0.0.1:7443 --server-name <SAN> --tls-dir pki/reader info   # SECURE-BOOT, TPM, VAR
+```
+
+`health` prints one row per check and the row `overall` last (`-o json` for a script, `agent/README.md`,
+"foilctl output"):
+
+```text
+NODE        NAME          STATUS   DETAIL
+127.0.0.1   usr-verity    PASS     /dev/mapper/usr dm-verity
+127.0.0.1   time-synced   PASS     clock synchronized; ntp system=[192.0.2.123] link=[] current=192.0.2.123
+…
+127.0.0.1   overall       PASS     boot CONFIRMED, entry foilbird_<V>.efi
+```
+
+`info` (and `config`) is a card of `KEY value` lines, `NODE` first. `AGENT-SHA256` is the sha256 of the agent's binary
+as the agent read it at start: compare it with `sha256sum /usr/bin/foil-agent` of the image you built. When the agent's
+version is not foilctl's, `info` prints one `WARNING: …` line on stderr (in every `-o`; the exit status stays 0):
+
+```text
+NODE                127.0.0.1
+HOSTNAME            w1
+VERSION             <V>
+OS                  foilbird
+KERNEL              <uname -r>
+AGENT               <agent version>
+AGENT-SHA256        <sha256 of /usr/bin/foil-agent on the node>
+CLIENT              <foilctl version>
+CLIENT-SHA256       <sha256 of this foilctl>
+API                 foilbird.agent.v1alpha1
+PROFILE             K8S
+MODE                OPERATIONAL
+SECURE-BOOT         true
+TPM                 true
+VAR                 LUKS2_TPM2
+CONFIG-GENERATION   1
+UPTIME              4m24s
+MACHINE-ID          <machine id>
+BOOT-ID             <boot id>
 ```
 
 ### Proxmox VE
@@ -133,11 +170,15 @@ qm start $V
 The configuration is applied through the API in one call, `ApplyConfig`, with the generation the node reports
 (`foilctl … config`). The role is explicit and fixed for the installation (`profiles/k8s-worker/README.md`, "Node role").
 
+The first control plane configuration of a node needs an `operator` certificate (`api/README.md`, "Rules"); a worker
+and later changes need only `controller`.
+
 ```sh
-G="--addr https://127.0.0.1:7443 --server-name <SAN> --tls-dir pki/controller"
+G="--addr https://127.0.0.1:7443 --server-name <SAN> --tls-dir pki/operator"
 
 # control plane: kubeadm init with your InitConfiguration (join tokens with ttl, graceful shutdown and kube-apiserver
-# audit are required: profiles/k8s-worker/README.md, "Control plane init configuration") and the cluster CA
+# audit are required, every key must be in the allowlist: profiles/k8s-worker/README.md, "Control plane init
+# configuration") and the cluster CA
 foilctl $G --hostname cp1 --mac <MAC> --dhcp --ntp <NTP server> --role control-plane \
   --k8s-init init.yaml --k8s-ca-crt ca.crt --k8s-ca-key ca.key --expected-generation <N> apply
 
@@ -146,10 +187,9 @@ foilctl $G --hostname w1 --mac <MAC> --dhcp --ntp <NTP server> --role worker \
   --k8s-endpoint <API server>:6443 --k8s-token <token> --k8s-ca-hash sha256:<hash> --expected-generation <N> apply
 ```
 
-If the reply says `reboot_required`, reboot through the agent (`foilctl … reboot`). The first Kubernetes join waits for a
+If the reply says `REBOOT-REQUIRED` `true`, reboot through the agent (`foilctl … reboot`). The first Kubernetes join waits for a
 synchronized clock (`agent/README.md`, "Boot confirmation"). `ApplyConfig` has no dry run and no automatic revert: a
-configuration that cuts the node off its network means a reinstall. Every `foilctl` option is listed at the top of
-`agent/src/bin/foilctl.rs`.
+configuration that cuts the node off its network means a reinstall. `foilctl --help` lists every command and option (`agent/src/cli.rs`).
 
 ## 7. Updates
 

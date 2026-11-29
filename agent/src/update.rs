@@ -24,6 +24,20 @@ pub const MANIFEST: &str = "SHA256SUMS";
 pub const MANIFEST_SIG: &str = "SHA256SUMS.gpg";
 const MAX_MANIFEST: u64 = 1 << 20;
 
+/// F-010: bounds of the network part of a stage (manifest, signature, release files), in one place; NodeConfig does not
+/// set them. The whole download of one operation ends after DOWNLOAD_DEADLINE; an attempt that receives less than
+/// MIN_RATE bytes per second over a RATE_WINDOW is retried like a stalled one (resumed with Range, same retry limit).
+/// Both end the stage as FAILED with STAGE_ERROR_DEADLINE; nothing outside staging has been touched by then.
+pub const DOWNLOAD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(4 * 3600);
+pub const MIN_RATE: u64 = 64 * 1024;
+pub const RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
+const BELOW_MIN_RATE: &str = "below minimum rate";
+
+/// At least `min_rate` bytes per second over `elapsed`.
+pub fn rate_ok(bytes: u64, elapsed: std::time::Duration, min_rate: u64) -> bool {
+    bytes as u128 * 1000 >= min_rate as u128 * elapsed.as_millis()
+}
+
 /// Parts a release must contain (file name after "<image-id>_<version>").
 const PARTS: &[(&str, &str)] = &[
     ("uki", ".efi"),
@@ -265,6 +279,9 @@ pub struct HttpChannel {
     >,
     pub retries: u32,
     pub idle_timeout: std::time::Duration,
+    /// minimum rate over every `rate_window` of a response body (F-010)
+    pub min_rate: u64,
+    pub rate_window: std::time::Duration,
 }
 
 enum Fail {
@@ -307,7 +324,7 @@ impl HttpChannel {
             .wrap_connector(http);
         let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new()).build(conn);
         let base = if url.ends_with('/') { url.to_string() } else { format!("{url}/") };
-        Ok(HttpChannel { base, client, retries: 3, idle_timeout: std::time::Duration::from_secs(30) })
+        Ok(HttpChannel { base, client, retries: 3, idle_timeout: std::time::Duration::from_secs(30), min_rate: MIN_RATE, rate_window: RATE_WINDOW })
     }
 
     async fn try_fetch(&self, url: &str, dest: &Path, limit: u64) -> Result<(), Fail> {
@@ -347,6 +364,7 @@ impl HttpChannel {
             .map_err(|e| Fail::Fatal(e.to_string()))?;
         let mut total = start;
         let mut body = resp.into_body();
+        let (mut window_at, mut window_bytes) = (tokio::time::Instant::now(), 0u64);
         loop {
             let frame = tokio::time::timeout(self.idle_timeout, body.frame())
                 .await
@@ -355,10 +373,22 @@ impl HttpChannel {
             let frame = frame.map_err(|e| Fail::Retry(format!("at {total} bytes: {e}")))?;
             if let Ok(data) = frame.into_data() {
                 total += data.len() as u64;
+                window_bytes += data.len() as u64;
                 if total > limit {
                     return Err(Fail::Fatal(format!("more than {limit} bytes")));
                 }
                 f.write_all(&data).await.map_err(|e| Fail::Fatal(e.to_string()))?;
+            }
+            let elapsed = window_at.elapsed();
+            if elapsed >= self.rate_window {
+                if !rate_ok(window_bytes, elapsed, self.min_rate) {
+                    return Err(Fail::Retry(format!(
+                        "{BELOW_MIN_RATE} {} B/s at {total} bytes ({window_bytes} bytes in {} ms)",
+                        self.min_rate,
+                        elapsed.as_millis()
+                    )));
+                }
+                (window_at, window_bytes) = (tokio::time::Instant::now(), 0);
             }
         }
         f.flush().await.map_err(|e| Fail::Fatal(e.to_string()))?;
@@ -567,6 +597,8 @@ pub struct Policy {
     pub keyring: Arc<Vec<u8>>,
     /// Upper bound of one release file.
     pub max_file: u64,
+    /// The whole download of one stage (F-010): DOWNLOAD_DEADLINE in the agent, short in tests.
+    pub download_deadline: std::time::Duration,
     /// FOILBIRD_PCR_EPOCH of the booted release (os-release); None = not set.
     pub booted_epoch: Option<u32>,
     /// /var is a LUKS2 device (GetInfo.var_protection). With no `var-epochs`
@@ -670,11 +702,27 @@ impl UpdateState {
             )
         })
     }
+    /// Phase of the current stage (IDLE without one).
+    pub fn phase(&self) -> StagePhase {
+        self.stage.as_ref().and_then(|s| StagePhase::try_from(s.phase).ok()).unwrap_or(StagePhase::Idle)
+    }
     pub fn staged_version(&self) -> Option<String> {
         self.stage
             .as_ref()
             .filter(|s| s.phase == StagePhase::Staged as i32)
             .and_then(|s| s.target.as_ref().map(|v| v.image_version.clone()))
+    }
+}
+
+/// Reboot during a stage (F-010). While it downloads or verifies nothing outside staging has been written: Reboot
+/// without expect_staged is allowed and ends the download (the next agent start removes the leftover). With
+/// expect_staged it is refused (nothing is staged yet). While enrolling or installing an image unit writes /var key
+/// slots or the slot: refused, which lasts at most the unit's limit (TimeoutStartSec: foil-var-epoch@ 5 min, foil-install@ 45 min).
+pub fn reboot_allowed(phase: StagePhase, expect_staged: bool) -> bool {
+    match phase {
+        StagePhase::Downloading | StagePhase::Verifying => !expect_staged,
+        StagePhase::Enrolling | StagePhase::Installing => false,
+        _ => true,
     }
 }
 
@@ -731,11 +779,26 @@ fn audit(op: &str, target: &str, result: &str, detail: &str) {
 }
 
 impl Stager {
+    /// Agent start only: remove `<v>.partial` of a stage the agent did not finish (a reboot or restart during the
+    /// download, F-010). While the agent runs a stage owns its directory, so nothing is removed then. The directory
+    /// `current` points at is kept (a staged release whose version itself ends in ".partial").
+    pub fn remove_unfinished(&self) {
+        let keep = std::fs::read_link(self.staging_root.join("current")).ok();
+        let Ok(rd) = std::fs::read_dir(&self.staging_root) else { return };
+        for e in rd.flatten() {
+            let (p, name) = (e.path(), PathBuf::from(e.file_name()));
+            if name.extension().is_some_and(|x| x == "partial") && keep.as_ref() != Some(&name) && p.is_dir() {
+                let r = std::fs::remove_dir_all(&p);
+                tracing::info!(dir = ?p.display().to_string(), ok = r.is_ok(), "staging: removed an unfinished download");
+            }
+        }
+    }
+
     /// Apply NodeConfig.update_channel (None = back to the image channel).
     pub fn set_override(&self, u: Option<&UpdateChannel>) {
         let v = u.map(|u| channel_from_config(u).inspect_err(|e| tracing::error!("update_channel: {e}")));
         let loc = u.map(override_url).unwrap_or_else(|| "image".into());
-        tracing::warn!(target: "audit", channel = %loc, ok = v.as_ref().is_none_or(|r| r.is_ok()), "release channel");
+        tracing::warn!(target: "audit", channel = ?loc, ok = v.as_ref().is_none_or(|r| r.is_ok()), "release channel");
         *self.channel_override.lock().unwrap() = v;
     }
 
@@ -827,14 +890,26 @@ impl Stager {
         }
     }
 
+    /// One file within the stage's download deadline (F-010): past it, or below the minimum rate after the retries,
+    /// STAGE_ERROR_DEADLINE.
+    async fn fetch(&self, ch: &dyn Channel, name: &str, dest: &Path, limit: u64, deadline: tokio::time::Instant) -> Result<(), (StageError, String)> {
+        match tokio::time::timeout_at(deadline, ch.fetch(name, dest, limit)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) if e.contains(BELOW_MIN_RATE) => Err((StageError::Deadline, e)),
+            Ok(Err(e)) => Err((StageError::Download, e)),
+            Err(_) => Err((StageError::Deadline, format!("{name}: download deadline {} s exceeded", self.policy.download_deadline.as_secs()))),
+        }
+    }
+
     async fn stage(&self, ch: &dyn Channel, op: &str, target: &str, dir: &Path) -> Result<String, (StageError, String)> {
         let dl = |e: String| (StageError::Download, e);
+        let deadline = tokio::time::Instant::now() + self.policy.download_deadline;
         let _ = tokio::fs::remove_dir_all(dir).await;
         tokio::fs::create_dir_all(dir).await.map_err(|e| dl(e.to_string()))?;
 
         // 1. signed manifest
-        ch.fetch(MANIFEST, &dir.join(MANIFEST), MAX_MANIFEST).await.map_err(dl)?;
-        ch.fetch(MANIFEST_SIG, &dir.join(MANIFEST_SIG), 64 * 1024).await.map_err(dl)?;
+        self.fetch(ch, MANIFEST, &dir.join(MANIFEST), MAX_MANIFEST, deadline).await?;
+        self.fetch(ch, MANIFEST_SIG, &dir.join(MANIFEST_SIG), 64 * 1024, deadline).await?;
         self.set(op, target, StagePhase::Verifying, StageError::None, "manifest").await;
         let manifest = tokio::fs::read(dir.join(MANIFEST)).await.map_err(|e| dl(e.to_string()))?;
         let sig = tokio::fs::read(dir.join(MANIFEST_SIG)).await.map_err(|e| dl(e.to_string()))?;
@@ -847,7 +922,7 @@ impl Stager {
         self.set(op, target, StagePhase::Downloading, StageError::None, "files").await;
         for f in &files {
             let p = dir.join(&f.name);
-            ch.fetch(&f.name, &p, self.policy.max_file).await.map_err(dl)?;
+            self.fetch(ch, &f.name, &p, self.policy.max_file, deadline).await?;
             let got = sha256_file(&p).await.map_err(|e| dl(e.to_string()))?;
             if got != f.sha256 {
                 return Err((StageError::HashMismatch, format!("{}: sha256 {got}, manifest {}", f.name, f.sha256)));
@@ -867,7 +942,7 @@ impl Stager {
             EpochGuard::Pass => String::new(),
             EpochGuard::Refuse(d) => return Err((StageError::EpochNotEnrolled, d)),
             EpochGuard::Unchecked(d) => {
-                tracing::warn!(target: "audit", op, version = target, detail = %d, "var-epoch guard");
+                tracing::warn!(target: "audit", op, version = target, detail = ?d, "var-epoch guard");
                 d
             }
         };
@@ -885,7 +960,7 @@ impl Stager {
         self.set(op, target, StagePhase::Enrolling, StageError::None, "").await;
         self.state.lock().await.enroll = Some(key_op(target, KeyOpPhase::Running, ""));
         let o = self.platform.var_epoch("enroll", target).await;
-        tracing::warn!(target: "audit", op, version = target, phase = o.phase.as_str_name(), detail = %o.detail, "var-epoch enroll");
+        tracing::warn!(target: "audit", op, version = target, phase = o.phase.as_str_name(), detail = ?o.detail, "var-epoch enroll");
         self.state.lock().await.enroll = Some(key_op(target, o.phase, &o.detail));
         if o.phase == KeyOpPhase::Failed {
             let _ = tokio::fs::remove_file(&cur).await;
@@ -925,7 +1000,7 @@ impl Stager {
         let before = self.policy.floor();
         let o = self.platform.var_epoch("raise", &booted).await;
         let after = self.policy.floor();
-        tracing::warn!(target: "audit", version = %booted, phase = o.phase.as_str_name(), floor_before = %before, floor_after = %after, detail = %o.detail, "var-epoch raise");
+        tracing::warn!(target: "audit", version = ?booted, phase = o.phase.as_str_name(), floor_before = ?before, floor_after = ?after, detail = ?o.detail, "var-epoch raise");
         let r = key_op(&booted, o.phase, &o.detail);
         self.state.lock().await.raise = Some(r.clone());
         Ok(r)
@@ -1065,7 +1140,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!("foil-floor-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("committed")).unwrap();
-        let mut p = Policy { image_id: "x".into(), booted: "2".into(), min_version: "1".into(), foilbird_state: Some(d.clone()), keyring: Arc::new(vec![]), max_file: 1, booted_epoch: Some(5), var_luks2: false };
+        let mut p = Policy { image_id: "x".into(), booted: "2".into(), min_version: "1".into(), foilbird_state: Some(d.clone()), keyring: Arc::new(vec![]), max_file: 1, download_deadline: DOWNLOAD_DEADLINE, booted_epoch: Some(5), var_luks2: false };
         assert_eq!(p.floor(), "1");
         std::fs::write(d.join("min_version"), "2\n").unwrap();
         assert_eq!(p.floor(), "2");
@@ -1089,7 +1164,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!("foil-epguard-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        let mut p = Policy { image_id: "x".into(), booted: "3".into(), min_version: "1".into(), foilbird_state: Some(d.clone()), keyring: Arc::new(vec![]), max_file: 1, booted_epoch: Some(2), var_luks2: true };
+        let mut p = Policy { image_id: "x".into(), booted: "3".into(), min_version: "1".into(), foilbird_state: Some(d.clone()), keyring: Arc::new(vec![]), max_file: 1, download_deadline: DOWNLOAD_DEADLINE, booted_epoch: Some(2), var_luks2: true };
         let refused = |g: EpochGuard| matches!(g, Refuse(ref t) if t.starts_with("EPOCH_NOT_ENROLLED"));
         // T20b run 1 after raise: only epoch 2 left, release 1 is epoch 1
         std::fs::write(d.join("var-epochs"), "2\n").unwrap();
@@ -1115,6 +1190,30 @@ mod tests {
             assert_eq!(p.epoch_guard("release 1", false, || panic!("read")), Pass);
         }
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// F-010: the rate floor and Reboot during a stage
+    #[test]
+    fn rate_floor_and_reboot_during_a_stage() {
+        use std::time::Duration;
+        assert!(rate_ok(MIN_RATE * 120, RATE_WINDOW, MIN_RATE));
+        assert!(!rate_ok(MIN_RATE * 120 - 1, RATE_WINDOW, MIN_RATE));
+        assert!(!rate_ok(4, Duration::from_secs(120), MIN_RATE), "1 byte per 29 s");
+        assert!(rate_ok(0, Duration::ZERO, MIN_RATE));
+        use StagePhase::*;
+        for (phase, plain, expect_staged) in [
+            (Unspecified, true, true),
+            (Idle, true, true),
+            (Downloading, true, false),
+            (Verifying, true, false),
+            (Enrolling, false, false),
+            (Installing, false, false),
+            (Staged, true, true),
+            (Failed, true, true),
+        ] {
+            assert_eq!(reboot_allowed(phase, false), plain, "{phase:?} without expect_staged");
+            assert_eq!(reboot_allowed(phase, true), expect_staged, "{phase:?} with expect_staged");
+        }
     }
 
     #[test]

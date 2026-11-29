@@ -7,6 +7,9 @@ Wants=foil-var-unlock.service
 # unlock by its condition, which is not a failure for Requires=
 Requires=foil-var-unlock.service
 After=foil-var-unlock.service
+# a plain var partition in a product build: refused at once, with a line on the console (skipped by its condition otherwise)
+Requires=foil-var-plain-refused.service
+After=foil-var-plain-refused.service
 Before=local-fs.target umount.target
 Conflicts=umount.target
 

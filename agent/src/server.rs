@@ -16,6 +16,9 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use tonic::{Request, Response, Status};
 
+/// sha256 of the agent's binary, read once at start (`run`); GetInfo.agent_sha256.
+static AGENT_SHA256: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 pub struct State {
     pub generation: u64,
     pub config: Option<pb::NodeConfig>,
@@ -105,7 +108,7 @@ impl Ops {
                     *cur = Some(OpSlot { kind, version: version.to_string(), rx: rx.clone() });
                     let op = |phase: pb::OperationPhase, detail: &str, end: i64, started: i64| pb::OperatorOperation {
                         kind: kind.to_string(),
-                        version: Some(pb::Version { image_version: version.to_string() }),
+                        version: Some(pb::Version { image_version: crate::text::prefix(version, 64).to_string() }),
                         phase: phase as i32,
                         detail: detail.to_string(),
                         started_unix: started,
@@ -129,10 +132,10 @@ impl Ops {
                             Err((_, m)) if m.starts_with("reboot: ") => (pb::OperationPhase::RebootPending, m.clone()),
                             Err((_, m)) => (pb::OperationPhase::Failed, m.clone()),
                         };
-                        tracing::info!(kind, version = %v, phase = phase.as_str_name(), detail = %detail, "operation finished");
+                        tracing::info!(kind, version = ?crate::text::prefix(&v, 64), phase = phase.as_str_name(), detail = ?detail, "operation finished");
                         *last.lock().unwrap_or_else(|e| e.into_inner()) = Some(pb::OperatorOperation {
                             kind: kind.to_string(),
-                            version: Some(pb::Version { image_version: v.clone() }),
+                            version: Some(pb::Version { image_version: crate::text::prefix(&v, 64).to_string() }),
                             phase: phase as i32,
                             detail,
                             started_unix: started,
@@ -430,6 +433,7 @@ impl NodeAgent for Agent {
             uptime_seconds: system::uptime_seconds(),
             var_protection: system::var_protection() as i32,
             api: crate::API.into(),
+            agent_sha256: AGENT_SHA256.get_or_init(system::self_sha256).clone(),
         }))
     }
 
@@ -459,20 +463,21 @@ impl NodeAgent for Agent {
     ) -> Result<Response<pb::ValidateConfigResponse>, Status> {
         authz::caller(&req)?;
         let c = req.into_inner().config.ok_or_else(|| Status::invalid_argument("config required"))?;
-        let errors = config::validate(&c);
+        // as ApplyConfig: against the configuration in force (the init in force, K13b)
+        let errors = config::validate_in_force(&c, self.state.lock().await.config.as_ref());
         Ok(Response::new(pb::ValidateConfigResponse { valid: errors.is_empty(), errors }))
     }
 
     async fn apply_config(&self, req: Request<pb::ApplyConfigRequest>) -> Result<Response<pb::ApplyConfigResponse>, Status> {
-        authz::caller(&req)?;
+        let caller = authz::caller(&req)?;
         let r = req.into_inner();
         let c = r.config.ok_or_else(|| Status::invalid_argument("config required"))?;
-        let errors = config::validate(&c);
+        let mut s = self.state.lock().await;
+        let errors = config::validate_in_force(&c, s.config.as_ref());
         if !errors.is_empty() {
             let msg: Vec<_> = errors.iter().map(|e| format!("{}: {}", e.field, e.message)).collect();
             return Err(Status::invalid_argument(msg.join("; ")));
         }
-        let mut s = self.state.lock().await;
         if r.expected_generation != s.generation {
             return Err(Status::failed_precondition(format!(
                 "generation is {}, expected {}",
@@ -481,6 +486,10 @@ impl NodeAgent for Agent {
         }
         if let Some(e) = role_change(s.config.as_ref(), &c) {
             return Err(Status::failed_precondition(e));
+        }
+        if let Some(e) = first_control_plane(s.config.as_ref(), &c, &caller.roles) {
+            tracing::warn!(target: "audit", caller_cn = ?caller.common_name, roles = ?caller.roles(), on_behalf_of = caller.on_behalf_of.as_deref().unwrap_or("-"), refused = ?e, "apply-config");
+            return Err(Status::permission_denied(e));
         }
         let generation = s.generation + 1;
         // against the booted section: applying a change and then undoing it before a reboot needs none
@@ -530,7 +539,7 @@ impl NodeAgent for Agent {
         }
         if let Some(rb) = self.rollback.lock().await.as_ref() {
             if rb.from.as_ref().map(|f| f.image_version.as_str()) == Some(v.as_str()) {
-                tracing::warn!(target: "audit", version = %v, "stage-update refused: rolled back on this node");
+                tracing::warn!(target: "audit", version = ?v, "stage-update refused: rolled back on this node");
                 return Err(Status::failed_precondition(format!(
                     "STAGE_ERROR_ROLLED_BACK: {v} was rolled back on this node ({}); stage a newer release",
                     rb.reason
@@ -581,19 +590,19 @@ impl NodeAgent for Agent {
                     let d = match e {
                         update::RaiseRefusal::NotBooted(d) | update::RaiseRefusal::NotCommitted(d) | update::RaiseRefusal::Busy(d) => d,
                     };
-                    tracing::warn!(target: "audit", caller_cn = %cn, roles = %roles, on_behalf_of = %obo, expect_booted = %v, refused = %d, "raise-min-version");
+                    tracing::warn!(target: "audit", caller_cn = ?cn, roles = ?roles, on_behalf_of = ?obo, expect_booted = ?crate::text::prefix(&v, 64), refused = ?d, "raise-min-version");
                     (tonic::Code::FailedPrecondition, d)
                 })?;
                 let after = stager.policy.floor();
                 tracing::warn!(
                     target: "audit",
-                    caller_cn = %cn,
-                    roles = %roles,
-                    on_behalf_of = %obo,
-                    version = %v,
+                    caller_cn = ?cn,
+                    roles = ?roles,
+                    on_behalf_of = ?obo,
+                    version = ?crate::text::prefix(&v, 64),
                     phase = pb::KeyOpPhase::try_from(r.phase).map(|p| p.as_str_name()).unwrap_or("?"),
-                    floor_before = %before,
-                    floor_after = %after,
+                    floor_before = ?before,
+                    floor_after = ?after,
                     "raise-min-version"
                 );
                 if r.phase == pb::KeyOpPhase::Failed as i32 {
@@ -610,7 +619,8 @@ impl NodeAgent for Agent {
 
     async fn list_units(&self, req: Request<pb::ListUnitsRequest>) -> Result<Response<pb::ListUnitsResponse>, Status> {
         authz::caller(&req)?;
-        let failed_only = req.into_inner().failed_only;
+        let q = req.into_inner();
+        let (failed_only, profile_only) = (q.failed_only, q.profile_only);
         type Row = (String, String, String, String, String, String, zbus::OwnedObjectPath, u32, String, zbus::OwnedObjectPath);
         let c = zbus::Connection::system().await.map_err(|e| Status::unavailable(e.to_string()))?;
         let rows: Vec<Row> = c
@@ -620,12 +630,19 @@ impl NodeAgent for Agent {
             .body()
             .deserialize()
             .map_err(|e| Status::internal(e.to_string()))?;
-        let mut units: Vec<pb::UnitStatus> = rows
+        let units: Vec<pb::UnitStatus> = rows
             .into_iter()
-            .filter(|r| !failed_only || r.3 == "failed")
-            .map(|r| pb::UnitStatus { name: r.0, description: r.1, load_state: r.2, active_state: r.3, sub_state: r.4 })
+            .map(|r| pb::UnitStatus { name: r.0, description: r.1, load_state: r.2, active_state: r.3, sub_state: r.4, ..Default::default() })
             .collect();
-        units.sort_by(|a, b| a.name.cmp(&b.name));
+        // profile_only: the profile's own list, in its order, with each unit's health check, last state change and
+        // whether systemd skipped it by a Condition; failed_only applies to either list
+        let mut units = system::select_units(units, self.profile().await, profile_only, failed_only);
+        if profile_only {
+            for u in units.iter_mut() {
+                u.state_change_unix = system::unit_state_change_unix(&c, &u.name).await;
+                u.condition_skipped = system::unit_condition_skipped(&c, &u.name).await;
+            }
+        }
         Ok(Response::new(pb::ListUnitsResponse { units }))
     }
 
@@ -669,7 +686,7 @@ impl NodeAgent for Agent {
         let res = match res {
             Ok(v) => v,
             Err(e) => {
-                tracing::warn!(target: "audit", caller_cn = %caller.common_name, roles = %caller.roles(), on_behalf_of = caller.on_behalf_of.as_deref().unwrap_or("-"), boot = r.boot, error = %e.message(), "emergency CollectDiagnostics refused");
+                tracing::warn!(target: "audit", caller_cn = ?caller.common_name, roles = ?caller.roles(), on_behalf_of = caller.on_behalf_of.as_deref().unwrap_or("-"), boot = r.boot, error = ?e.message(), "emergency CollectDiagnostics refused");
                 return Err(e);
             }
         };
@@ -677,8 +694,8 @@ impl NodeAgent for Agent {
         let message_bytes: u64 = entries.iter().map(|e| e.message.len() as u64).sum();
         tracing::warn!(
             target: "audit",
-            caller_cn = %caller.common_name,
-            roles = %caller.roles(),
+            caller_cn = ?caller.common_name,
+            roles = ?caller.roles(),
             on_behalf_of = caller.on_behalf_of.as_deref().unwrap_or("-"),
             boot = r.boot,
             entries = entries.len(),
@@ -694,14 +711,14 @@ impl NodeAgent for Agent {
         let r = req.into_inner();
         let want = r.expect_booted.map(|v| v.image_version).unwrap_or_default();
         let mut reason = r.reason.replace(['\n', '\r'], " ");
-        reason.truncate(200);
+        crate::text::clip_to(&mut reason, 200);
         let who = match &caller.on_behalf_of {
             Some(o) => format!("{} (on behalf of {o})", caller.common_name),
             None => caller.common_name.clone(),
         };
         let obo = caller.on_behalf_of.as_deref().unwrap_or("-");
         let refuse = |d: String| {
-            tracing::warn!(target: "audit", caller_cn = %caller.common_name, roles = %caller.roles(), on_behalf_of = obo, expect_booted = %want, refused = %d, "rollback");
+            tracing::warn!(target: "audit", caller_cn = ?caller.common_name, roles = ?caller.roles(), on_behalf_of = obo, expect_booted = ?crate::text::prefix(&want, 64), refused = ?d, "rollback");
             Status::failed_precondition(d)
         };
         let p = &self.stager.policy;
@@ -757,7 +774,7 @@ impl NodeAgent for Agent {
             update::EpochGuard::Pass => String::new(),
             update::EpochGuard::Refuse(d) => return Err(refuse(d)),
             update::EpochGuard::Unchecked(d) => {
-                tracing::warn!(target: "audit", caller_cn = %caller.common_name, expect_booted = %want, to = %prev, warning = %d, "rollback: var-epoch guard");
+                tracing::warn!(target: "audit", caller_cn = ?caller.common_name, expect_booted = ?crate::text::prefix(&want, 64), to = ?prev, warning = ?d, "rollback: var-epoch guard");
                 d
             }
         };
@@ -784,12 +801,12 @@ impl NodeAgent for Agent {
             .ops
             .run("rollback", &want, async move {
                 if resume {
-                    tracing::warn!(target: "audit", caller_cn = %cn, expect_booted = %v, "rollback: the entry is already abandoned (interrupted rollback); recording and rebooting");
+                    tracing::warn!(target: "audit", caller_cn = ?cn, expect_booted = ?crate::text::prefix(&v, 64), "rollback: the entry is already abandoned (interrupted rollback); recording and rebooting");
                 } else {
                     let r = stager.platform.abandon(&v).await;
                     system::esp_names_changed();
                     if let Err(e) = r {
-                        tracing::warn!(target: "audit", caller_cn = %cn, expect_booted = %v, error = %e, "rollback failed");
+                        tracing::warn!(target: "audit", caller_cn = ?cn, expect_booted = ?crate::text::prefix(&v, 64), error = ?e.to_string(), "rollback failed");
                         return Err((tonic::Code::Aborted, format!("rollback unit: {e}")));
                     }
                 }
@@ -797,7 +814,7 @@ impl NodeAgent for Agent {
                 let boot_id = system::read_trim("/proc/sys/kernel/random/boot_id");
                 rollback::record_operator(&paths, &v, &prev, &boot_id, unix_now().max(0) as u64, &who, &reason)
                     .map_err(|e| (tonic::Code::Internal, format!("record rollback: {e}")))?;
-                tracing::warn!(target: "audit", caller_cn = %cn, roles = %roles, on_behalf_of = %obo, from = %v, to = %prev, reason = %reason, "rollback: rebooting into the previous release");
+                tracing::warn!(target: "audit", caller_cn = ?cn, roles = ?roles, on_behalf_of = ?obo, from = ?crate::text::prefix(&v, 64), to = ?prev, reason = ?reason, "rollback: rebooting into the previous release");
                 stager.platform.reboot().await.map_err(|e| (tonic::Code::Internal, format!("reboot: {e}")))?;
                 Ok(OpOk::Rollback(pb::RollbackResponse { from: Some(pb::Version { image_version: v }), to: Some(pb::Version { image_version: prev }), boot_id, warning }))
             })
@@ -816,7 +833,8 @@ impl NodeAgent for Agent {
         }
         {
             let st = self.stager.state.lock().await;
-            if st.busy() {
+            // F-010: a stage that only downloads or verifies does not take Reboot away (without expect_staged)
+            if !update::reboot_allowed(st.phase(), r.expect_staged.is_some()) {
                 return Err(Status::failed_precondition("an update is being staged"));
             }
             if let Some(want) = r.expect_staged.map(|v| v.image_version) {
@@ -829,9 +847,9 @@ impl NodeAgent for Agent {
                 }
             }
         }
-        let mut reason = r.reason;
-        reason.truncate(200);
-        tracing::warn!(target: "audit", caller_cn = %caller.common_name, roles = %caller.roles(), on_behalf_of = caller.on_behalf_of.as_deref().unwrap_or("-"), reason = %reason, "reboot");
+        let mut reason = r.reason.replace(['\n', '\r'], " ");
+        crate::text::clip_to(&mut reason, 200);
+        tracing::warn!(target: "audit", caller_cn = ?caller.common_name, roles = ?caller.roles(), on_behalf_of = caller.on_behalf_of.as_deref().unwrap_or("-"), reason = ?reason, "reboot");
         let boot_id = system::read_trim("/proc/sys/kernel/random/boot_id");
         if let Some(staged) = self.stager.state.lock().await.staged_version() {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -941,6 +959,16 @@ pub fn role_change(old: Option<&pb::NodeConfig>, new: &pb::NodeConfig) -> Option
     })
 }
 
+/// F-012 (K13b): the first CONTROL_PLANE configuration of a node without a role (no API config, a bridge boot, a config
+/// without k8s) needs the operator role. Its k8s.init is what kubeadm init runs as root on the node and its registries
+/// pick where the control plane images come from; a configurer or controller may still configure a WORKER, and change
+/// a node that already is a CONTROL_PLANE (its init is not run again). Checked after `role_change`. Pure, for tests.
+pub fn first_control_plane(old: Option<&pb::NodeConfig>, new: &pb::NodeConfig, roles: &[pb::Role]) -> Option<String> {
+    let had_role = old.is_some_and(|o| config::role(o) != pb::NodeRole::Unspecified);
+    (config::role(new) == pb::NodeRole::ControlPlane && !had_role && !roles.contains(&pb::Role::Operator))
+        .then(|| "the first CONTROL_PLANE configuration of a node needs the operator role".to_string())
+}
+
 pub fn k8s_fingerprint(k: Option<&pb::K8sConfig>) -> String {
     use prost::Message;
     use sha2::Digest;
@@ -1021,6 +1049,26 @@ mod tests {
             assert!(e.contains("needs a reinstall"), "{e}");
         }
         assert!(role_change(Some(&w), &cp).unwrap().starts_with("role: NODE_ROLE_WORKER -> NODE_ROLE_CONTROL_PLANE"));
+    }
+
+    /// K13b (b): the first CONTROL_PLANE of a node without a role needs the operator; a worker, a node that already
+    /// is a control plane, and a node with a role (refused by `role_change` before) do not.
+    #[test]
+    fn first_control_plane_needs_the_operator_role() {
+        use pb::Role::{Configurer, Controller, Operator};
+        let node = |r: pb::NodeRole, k8s: bool| pb::NodeConfig { role: r as i32, k8s: k8s.then(pb::K8sConfig::default), ..Default::default() };
+        let (w, cp, none) = (node(pb::NodeRole::Worker, true), node(pb::NodeRole::ControlPlane, true), node(pb::NodeRole::Unspecified, false));
+        for old in [None, Some(&none)] {
+            for roles in [&[Configurer][..], &[Controller], &[Configurer, Controller]] {
+                let e = first_control_plane(old, &cp, roles).expect("refused");
+                assert!(e.contains("needs the operator role"), "{e}");
+                assert_eq!(first_control_plane(old, &w, roles), None, "a worker");
+                assert_eq!(first_control_plane(old, &none, roles), None, "no k8s");
+            }
+            assert_eq!(first_control_plane(old, &cp, &[Operator]), None);
+            assert_eq!(first_control_plane(old, &cp, &[Controller, Operator]), None);
+        }
+        assert_eq!(first_control_plane(Some(&cp), &cp, &[Configurer]), None, "already a control plane");
     }
 
     #[test]
@@ -1114,11 +1162,35 @@ pub async fn run(
     tls_dir: &std::path::Path,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // the bind tonic's serve_with_shutdown(addr) did: std bind, non-blocking, into tokio
+    let l = std::net::TcpListener::bind(listen)?;
+    l.set_nonblocking(true)?;
+    run_incoming(paths, state, stager, rollback, tokio::net::TcpListener::from_std(l)?, tls_dir, shutdown).await
+}
+
+/// [`run`] on a listener that is already bound, for tests and embedding: the caller binds (e.g. 127.0.0.1:0) and knows
+/// the port before the server starts, with no window in which another process could take it.
+pub async fn run_incoming(
+    paths: Paths,
+    state: State,
+    stager: Arc<update::Stager>,
+    rollback: Option<pb::RollbackInfo>,
+    listener: tokio::net::TcpListener,
+    tls_dir: &std::path::Path,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
+    let listen = listener.local_addr()?;
+    // tonic's Server defaults for serve_with_shutdown(addr): TCP_NODELAY on, no keepalive
+    let incoming = tonic::transport::server::TcpIncoming::from(listener).with_nodelay(Some(true));
+    AGENT_SHA256.get_or_init(system::self_sha256); // once, at start
     let rd = |n: &str| std::fs::read(tls_dir.join(n)).map_err(|e| format!("{n}: {e}"));
     let tls = ServerTlsConfig::new()
         .identity(Identity::from_pem(rd("agent.tls-cert")?, rd("agent.tls-key")?))
         .client_ca_root(Certificate::from_pem(rd("agent.tls-ca")?));
+    // parse the TLS identity (PEM, key of the certificate) before anything can confirm a boot: a broken identity must
+    // stop the agent while the boot is still unconfirmed, so that the tries run out and A/B rolls back
+    let server = Server::builder().tls_config(tls)?;
     if paths.live {
         // a pending update is done once its boot is confirmed
         let (p, booted) = (paths.clone(), stager.policy.booted.clone());
@@ -1140,8 +1212,7 @@ pub async fn run(
     }
     let agent = Agent { paths, state: Arc::new(Mutex::new(state)), stager, rollback: Arc::new(Mutex::new(rollback)), ops: Arc::default() };
     tracing::info!(%listen, "serving");
-    Server::builder()
-        .tls_config(tls)?
+    server
         // every response names the agent's API (compat): a client of another version can say so
         .layer(crate::compat::ApiHeaderLayer(crate::API))
         // authorization before any handler: no role or a role the RPC does not list -> denied; a path this agent
@@ -1150,7 +1221,7 @@ pub async fn run(
         .add_service(pb::node_agent_server::NodeAgentServer::new(agent))
         // Discovery (ADR 0016): no state, no configuration, no /var; answers in every mode the agent serves at all
         .add_service(crate::discovery_pb::discovery_server::DiscoveryServer::new(Discovery))
-        .serve_with_shutdown(listen, shutdown)
+        .serve_with_incoming_shutdown(incoming, shutdown)
         .await?;
     Ok(())
 }

@@ -129,7 +129,7 @@ vm_wait_serial() {
 ctl() {
   local name=$1 role=$2; shift 2
   timeout "${CTL_T:-60}" "${FOILCTL:?}" --addr "https://127.0.0.1:$(vm_port "$name")" --server-name "$SERVER_NAME" \
-    --tls-dir "$KEYS/pki/$role" "$@" 2>&1
+    --tls-dir "$KEYS/pki/$role" -o debug "$@" 2>&1
 }
 
 vm_wait_api() {

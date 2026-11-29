@@ -63,24 +63,29 @@ struct Srv {
 }
 
 async fn start(pki: &Pki, root: &std::path::Path, stager: Arc<foil_agent::update::Stager>) -> Srv {
+    let state = State { generation: 0, config: None, source: pb::ConfigSource::None, booted_k8s: "none".into() };
+    start_with(pki, root, stager, state).await
+}
+
+async fn start_with(pki: &Pki, root: &std::path::Path, stager: Arc<foil_agent::update::Stager>, state: State) -> Srv {
     let tls = root.join("tls");
     std::fs::create_dir_all(&tls).unwrap();
     let (scrt, skey) = pki.leaf("localhost", &[], vec![ExtendedKeyUsagePurpose::ServerAuth]);
     std::fs::write(tls.join("agent.tls-cert"), scrt).unwrap();
     std::fs::write(tls.join("agent.tls-key"), skey).unwrap();
     std::fs::write(tls.join("agent.tls-ca"), &pki.ca_pem).unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    // bound now and served as is: no window in which a parallel test could take the port
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
     let paths = Paths::with_root(root.to_path_buf());
-    let state = State { generation: 0, config: None, source: pb::ConfigSource::None, booted_k8s: "none".into() };
     let (stop, rx) = tokio::sync::oneshot::channel::<()>();
     let task = tokio::spawn(async move {
-        server::run(paths, state, stager, None, format!("127.0.0.1:{port}").parse().unwrap(), &tls, async {
+        server::run_incoming(paths, state, stager, None, l, &tls, async {
             let _ = rx.await;
         })
         .await
         .unwrap()
     });
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     Srv { port, stop, task }
 }
 
@@ -458,4 +463,253 @@ async fn rpc_cancel_panicked_rollback_frees_the_slot() {
         assert_eq!(info.reason.contains("completed after an interrupted rollback"), at == common::PanicAt::After, "{at:?}: {info:?}");
         let _ = n.srv.stop.send(());
     }
+}
+
+/// A reason over 200 bytes in a non-Latin script, with byte 200 inside a character, is cut on a character
+/// boundary; the Rollback runs (the agent does not abort) and the next start reports it with the cut reason.
+#[tokio::test(flavor = "multi_thread")]
+async fn rollback_reason_cut_on_a_char_boundary() {
+    let n = rb_node("rb-utf8", Some("foilbird_1.efi")).await;
+    let reason = format!("x{}", "я".repeat(150)); // 301 bytes, byte 200 inside a character
+    assert!(!reason.is_char_boundary(200));
+    let mut c = client(&n.pki, n.srv.port, &["controller"], vec![ExtendedKeyUsagePurpose::ClientAuth]).await;
+    let r = c.rollback(rb("1", &reason)).await.expect("rollback with a long non-ASCII reason").into_inner();
+    assert_eq!(r.to.unwrap().image_version, "0.9");
+    assert_eq!(n.mock.reboots.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let info = rollback::evaluate(&n.paths, "foilbird", "0.9", "next-boot", 1000).expect("rollback reported");
+    assert_eq!(info.reason_code, pb::RollbackReason::Operator as i32, "{info:?}");
+    assert!(info.reason.ends_with(&format!(": x{}", "я".repeat(99))), "{}", info.reason);
+    let _ = n.srv.stop.send(());
+}
+
+/// The same reason on Reboot: accepted, the node reboots (the agent does not abort before the audit line).
+#[tokio::test(flavor = "multi_thread")]
+async fn reboot_reason_cut_on_a_char_boundary() {
+    let n = rb_node("reboot-utf8", Some("foilbird_1.efi")).await;
+    let reason = format!("x{}", "я".repeat(150));
+    let mut c = client(&n.pki, n.srv.port, &["updater"], vec![ExtendedKeyUsagePurpose::ClientAuth]).await;
+    c.reboot(pb::RebootRequest { reason, expect_staged: None }).await.expect("reboot with a long non-ASCII reason");
+    assert_eq!(n.mock.reboots.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let _ = n.srv.stop.send(());
+}
+
+/// A writer for a scoped log subscriber in the format of the agent's journal (logfmt): the audit lines of a test.
+#[derive(Clone)]
+struct LogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+impl std::io::Write for LogBuf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The agent's journal format (with `<N>`) into a buffer, for this thread (a current-thread runtime: the server too).
+fn log_capture() -> (LogBuf, tracing::subscriber::DefaultGuard) {
+    let buf = LogBuf(Arc::new(std::sync::Mutex::new(Vec::new())));
+    let w = buf.clone();
+    let base = tracing_subscriber::fmt::format().with_ansi(false).without_time().with_target(false);
+    let sub = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || w.clone())
+        .event_format(foil_agent::logfmt::JournalPriority(base))
+        .finish();
+    (buf.clone(), tracing::subscriber::set_default(sub))
+}
+
+fn log_text(b: &LogBuf) -> String {
+    String::from_utf8_lossy(&b.0.lock().unwrap()).into_owned()
+}
+
+/// A client string that looks like another audit line stays in its own line and field: Reboot (CR/LF become spaces, as
+/// in Rollback; the value is quoted), a refused Rollback and a refused RaiseMinVersion (expect_booted with a line feed:
+/// escaped as \n, in the audit line and in the INFO line "operation finished" of the raise).
+#[tokio::test]
+async fn audit_line_injection_stays_one_line() {
+    let (buf, _g) = log_capture();
+    let n = rb_node("audit-inject", Some("foilbird_1.efi")).await;
+    let evil = "x\n<4> WARN audit cn=x denied";
+    let mut c = client(&n.pki, n.srv.port, &["controller"], vec![ExtendedKeyUsagePurpose::ClientAuth]).await;
+    let e = c.rollback(rb(evil, "t")).await.unwrap_err();
+    assert_eq!(e.code(), Code::FailedPrecondition, "{e:?}");
+    let mut u = client(&n.pki, n.srv.port, &["updater"], vec![ExtendedKeyUsagePurpose::ClientAuth]).await;
+    u.reboot(pb::RebootRequest { reason: evil.into(), expect_staged: None }).await.expect("reboot");
+    let mut o = client(&n.pki, n.srv.port, &["operator"], vec![ExtendedKeyUsagePurpose::ClientAuth]).await;
+    let e = o.raise_min_version(pb::RaiseMinVersionRequest { expect_booted: Some(pb::Version { image_version: evil.into() }) }).await.unwrap_err();
+    assert_eq!(e.code(), Code::FailedPrecondition, "{e:?}");
+    let _ = n.srv.stop.send(());
+    let out = log_text(&buf);
+    assert!(!out.lines().any(|l| l.starts_with("<4> WARN audit")), "{out}");
+    // the audit lines of the refused Rollback and of the refused RaiseMinVersion
+    let rb_lines: Vec<&str> = out.lines().filter(|l| l.contains(r#"expect_booted="x\n<4> WARN audit cn=x denied""#)).collect();
+    assert_eq!(rb_lines.len(), 2, "{out}");
+    assert!(rb_lines.iter().all(|l| l.starts_with("<4>")), "{out}");
+    let reboot: Vec<&str> = out.lines().filter(|l| l.contains(r#"reason="x <4> WARN audit cn=x denied""#)).collect();
+    assert_eq!(reboot.len(), 1, "{out}");
+    assert!(reboot[0].starts_with("<4>") && reboot[0].contains("reboot") && reboot[0].contains(r#"roles="updater""#), "{out}");
+    let fin: Vec<&str> = out.lines().filter(|l| l.contains("operation finished")).collect();
+    assert_eq!(fin.len(), 1, "{out}");
+    assert!(fin[0].starts_with("<6>") && fin[0].contains(r#"version="x\n<4> WARN audit cn=x denied""#), "{out}");
+    assert!(fin[0].contains(r#"detail="booted version is 1, expected x\n<4> WARN audit cn=x denied""#), "{out}");
+}
+
+/// expect_booted is cut to 64 bytes only where it is shown (audit line, GetUpdateStatus.operation); the comparison with
+/// the booted release uses the whole value: a value whose first 64 bytes are the booted version is still refused.
+#[tokio::test]
+async fn long_expect_booted_compared_whole_shown_cut() {
+    let (buf, _g) = log_capture();
+    let root = common::tmp("expect-64");
+    let pki = Pki::new();
+    let paths = Paths::with_root(root.clone());
+    std::fs::create_dir_all(paths.foilbird_state.join("committed")).unwrap();
+    let booted = "1".repeat(64);
+    std::fs::write(paths.foilbird_state.join("committed").join(&booted), b"").unwrap();
+    let mock = Arc::new(common::Mock::default());
+    let s = common::stager_with(common::fixtures().join("channel"), root.join("staging"), "0", mock.clone(), Some(paths.foilbird_state.clone()));
+    let mut st = Arc::try_unwrap(s).ok().expect("the only owner");
+    st.policy.booted = booted.clone();
+    let srv = start(&pki, &root, Arc::new(st)).await;
+    let long = format!("{booted}9");
+    let ver = |v: &str| Some(pb::Version { image_version: v.into() });
+    let mut c = client(&pki, srv.port, &["operator"], vec![ExtendedKeyUsagePurpose::ClientAuth]).await;
+    let e = c.rollback(pb::RollbackRequest { expect_booted: ver(&long), reason: "t".into() }).await.unwrap_err();
+    assert_eq!(e.code(), Code::FailedPrecondition, "{e:?}");
+    assert!(e.message().starts_with("booted version is "), "{}", e.message());
+    let e = c.raise_min_version(pb::RaiseMinVersionRequest { expect_booted: ver(&long) }).await.unwrap_err();
+    assert_eq!(e.code(), Code::FailedPrecondition, "{e:?}");
+    assert!(mock.abandons.lock().unwrap().is_empty());
+    assert_eq!(mock.reboots.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let o = c.get_update_status(pb::GetUpdateStatusRequest {}).await.unwrap().into_inner().operation.expect("the refused raise");
+    assert_eq!(o.kind, "raise-min-version");
+    assert_eq!(o.phase, pb::OperationPhase::Failed as i32, "{o:?}");
+    assert_eq!(o.version.unwrap().image_version, booted, "shown cut to 64 bytes");
+    let _ = srv.stop.send(());
+    let out = log_text(&buf);
+    let shown = format!(r#"expect_booted="{booted}""#);
+    assert_eq!(out.lines().filter(|l| l.contains(&shown)).count(), 2, "{out}");
+    assert!(!out.contains(&format!(r#"expect_booted="{long}""#)), "{out}");
+}
+
+const CP_INIT: &str = "apiVersion: kubeadm.k8s.io/v1beta4\nkind: InitConfiguration\nbootstrapTokens:\n- token: \"abcdef.0123456789abcdef\"\n  ttl: 2h\n---\napiVersion: kubeadm.k8s.io/v1beta4\nkind: ClusterConfiguration\napiServer:\n  extraArgs:\n  - {name: audit-policy-file, value: /usr/lib/foilbird/kubernetes/audit-policy.yaml}\n  - {name: audit-log-path, value: /var/log/kubernetes/audit/audit.log}\n  extraVolumes:\n  - {name: audit-policy, hostPath: /usr/lib/foilbird/kubernetes/audit-policy.yaml, mountPath: /usr/lib/foilbird/kubernetes/audit-policy.yaml, readOnly: true, pathType: File}\n  - {name: audit-log, hostPath: /var/log/kubernetes/audit, mountPath: /var/log/kubernetes/audit, pathType: DirectoryOrCreate}\n---\napiVersion: kubelet.config.k8s.io/v1beta1\nkind: KubeletConfiguration\nshutdownGracePeriod: 60s\nshutdownGracePeriodCriticalPods: 20s\n";
+
+/// CP_INIT with a key outside the allowlist (as accepted before it): controllerManager.extraArgs.
+fn init_outside_allowlist() -> String {
+    CP_INIT.replace(
+        "pathType: DirectoryOrCreate}\n---",
+        "pathType: DirectoryOrCreate}\ncontrollerManager:\n  extraArgs:\n  - {name: bind-address, value: 0.0.0.0}\n---",
+    )
+}
+
+fn node_config(role: pb::NodeRole, k8s: pb::K8sConfig) -> pb::NodeConfig {
+    pb::NodeConfig {
+        schema: 1,
+        hostname: "node-01".into(),
+        network: Some(pb::NetworkConfig {
+            interfaces: vec![pb::Interface { r#match: Some(pb::interface::Match::Name("enp1s0".into())), dhcp4: true, ..Default::default() }],
+        }),
+        role: role as i32,
+        k8s: Some(k8s),
+        ..Default::default()
+    }
+}
+
+fn cp_config(init: &str) -> pb::NodeConfig {
+    let key = KeyPair::generate().unwrap();
+    let mut p = CertificateParams::new(vec![]).unwrap();
+    p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca = p.self_signed(&key).unwrap();
+    let secret = |v: String| Some(pb::SecretString { value: v, sha256: String::new() });
+    node_config(
+        pb::NodeRole::ControlPlane,
+        pb::K8sConfig { init: secret(init.into()), cluster_ca_crt: ca.pem(), cluster_ca_key: secret(key.serialize_pem()), ..Default::default() },
+    )
+}
+
+fn worker_config() -> pb::NodeConfig {
+    node_config(
+        pb::NodeRole::Worker,
+        pb::K8sConfig {
+            api_server_endpoint: "192.0.2.1:6443".into(),
+            bootstrap_token: Some(pb::SecretString { value: "abcdef.0123456789abcdef".into(), sha256: String::new() }),
+            ca_cert_hashes: vec![format!("sha256:{}", "0".repeat(64))],
+            ..Default::default()
+        },
+    )
+}
+
+fn with_ntp(mut c: pb::NodeConfig, server: &str) -> pb::NodeConfig {
+    c.time = Some(pb::TimeConfig { servers: vec![server.into()] });
+    c
+}
+
+fn apply(c: &pb::NodeConfig, generation: u64) -> pb::ApplyConfigRequest {
+    pb::ApplyConfigRequest { config: Some(c.clone()), expected_generation: generation }
+}
+
+/// K13b (b): the first CONTROL_PLANE configuration of a node without a role needs the operator: from configurer and
+/// controller PERMISSION_DENIED with an audit line, nothing written; from operator applied, and then a controller may
+/// change the control plane. A WORKER needs no operator.
+#[tokio::test]
+async fn first_control_plane_needs_the_operator() {
+    let (buf, _g) = log_capture();
+    let root = common::tmp("first-cp");
+    let pki = Pki::new();
+    let mock = Arc::new(common::Mock::default());
+    let srv = start(&pki, &root, common::stager(common::fixtures().join("channel"), root.join("staging"), "0", mock.clone())).await;
+    let paths = Paths::with_root(root.clone());
+    let cp = cp_config(CP_INIT);
+    let ca = || vec![ExtendedKeyUsagePurpose::ClientAuth];
+    for role in ["configurer", "controller"] {
+        let mut c = client(&pki, srv.port, &[role], ca()).await;
+        let e = c.apply_config(apply(&cp, 0)).await.unwrap_err();
+        assert_eq!(e.code(), Code::PermissionDenied, "{role}: {e:?}");
+        assert!(e.message().contains("first CONTROL_PLANE configuration of a node needs the operator role"), "{}", e.message());
+    }
+    assert!(!paths.state_dir.join("config.pb").exists(), "nothing written after the refusals");
+    let mut o = client(&pki, srv.port, &["operator"], ca()).await;
+    assert_eq!(o.apply_config(apply(&cp, 0)).await.expect("operator").into_inner().generation, 1);
+    let mut c = client(&pki, srv.port, &["controller"], ca()).await;
+    let r = c.apply_config(apply(&with_ntp(cp.clone(), "192.0.2.123"), 1)).await.expect("controller changes a control plane");
+    assert_eq!(r.into_inner().generation, 2);
+    let _ = srv.stop.send(());
+    srv.task.await.unwrap();
+    let out = log_text(&buf);
+    let audit: Vec<&str> = out.lines().filter(|l| l.contains("apply-config") && l.contains("needs the operator role")).collect();
+    assert_eq!(audit.len(), 2, "{out}");
+    assert!(audit.iter().all(|l| l.starts_with("<4>")), "{out}");
+    assert!(audit[0].contains(r#"roles="configurer""#) && audit[1].contains(r#"roles="controller""#), "{out}");
+
+    // a worker on a fresh node: configurer, as before
+    let root = common::tmp("first-worker");
+    let srv = start(&pki, &root, common::stager(common::fixtures().join("channel"), root.join("staging"), "0", mock)).await;
+    let mut c = client(&pki, srv.port, &["configurer"], ca()).await;
+    assert_eq!(c.apply_config(apply(&worker_config(), 0)).await.expect("worker").into_inner().generation, 1);
+    let _ = srv.stop.send(());
+    srv.task.await.unwrap();
+}
+
+/// K13b (c): a control plane whose init was accepted before the allowlist (outside it) takes another ApplyConfig with
+/// the same init (here a new NTP server), from a controller; a changed init is checked in full (INVALID_ARGUMENT).
+#[tokio::test]
+async fn init_in_force_outside_the_allowlist_is_taken_unchanged() {
+    let root = common::tmp("init-in-force");
+    let pki = Pki::new();
+    let mock = Arc::new(common::Mock::default());
+    let old = cp_config(&init_outside_allowlist());
+    let state = State { generation: 1, config: Some(old.clone()), source: pb::ConfigSource::Api, booted_k8s: "none".into() };
+    let srv = start_with(&pki, &root, common::stager(common::fixtures().join("channel"), root.join("staging"), "0", mock), state).await;
+    let mut c = client(&pki, srv.port, &["controller"], vec![ExtendedKeyUsagePurpose::ClientAuth]).await;
+    let v = c.validate_config(pb::ValidateConfigRequest { config: Some(old.clone()) }).await.unwrap().into_inner();
+    assert!(v.valid, "{:?}", v.errors);
+    let r = c.apply_config(apply(&with_ntp(old.clone(), "192.0.2.123"), 1)).await.expect("the same init");
+    assert_eq!(r.into_inner().generation, 2);
+    let mut changed = old.clone();
+    changed.k8s.as_mut().unwrap().init.as_mut().unwrap().value = init_outside_allowlist().replace("ttl: 2h", "ttl: 3h");
+    let e = c.apply_config(apply(&changed, 2)).await.unwrap_err();
+    assert_eq!(e.code(), Code::InvalidArgument, "{e:?}");
+    assert!(e.message().contains("k8s.init: ClusterConfiguration.controllerManager: not allowed"), "{}", e.message());
+    let _ = srv.stop.send(());
+    srv.task.await.unwrap();
 }

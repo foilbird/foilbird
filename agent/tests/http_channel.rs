@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! HTTP channel against an in-process HTTP/1.1 server: release staged over
 //! HTTP; connection drop mid-file recovered by retry (with Range); permanent
-//! drop, tampered file and foreign signature refused, slot untouched.
+//! drop, tampered file and foreign signature refused, slot untouched; a channel that drips (F-010) ends the stage
+//! with STAGE_ERROR_DEADLINE (minimum rate, overall deadline).
 mod common;
 use common::*;
 use foil_agent::pb::{StageError, StagePhase};
@@ -15,6 +16,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 struct Plan {
     drop_once: HashMap<String, bool>, // name -> already dropped
     drop_always: Vec<String>,
+    drip: Vec<String>, // sent one byte every 200 ms
     requests: Vec<(String, Option<String>)>, // (name, range)
 }
 
@@ -32,11 +34,11 @@ async fn serve(dir: PathBuf, plan: Arc<Mutex<Plan>>) -> u16 {
                 let path = req.split_whitespace().nth(1).unwrap_or("/").trim_start_matches('/').to_string();
                 let name = path.rsplit('/').next().unwrap_or("").to_string();
                 let range = req.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("range: bytes=").map(|r| r.trim_end_matches('-').to_string()));
-                let (drop, data) = {
+                let (drop, drip, data) = {
                     let mut p = plan.lock().unwrap();
                     p.requests.push((name.clone(), range.clone()));
                     let once = p.drop_once.get_mut(&name).map(|d| !std::mem::replace(d, true)).unwrap_or(false);
-                    (once || p.drop_always.contains(&name), std::fs::read(dir.join(&name)).ok())
+                    (once || p.drop_always.contains(&name), p.drip.contains(&name), std::fs::read(dir.join(&name)).ok())
                 };
                 let Some(data) = data else {
                     let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await;
@@ -53,6 +55,15 @@ async fn serve(dir: PathBuf, plan: Arc<Mutex<Plan>>) -> u16 {
                 if drop {
                     let _ = s.write_all(&body[..body.len() / 2]).await;
                     return; // connection closed mid-body
+                }
+                if drip {
+                    for b in body {
+                        if s.write_all(&[*b]).await.is_err() {
+                            return;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    }
+                    return;
                 }
                 let _ = s.write_all(body).await;
             });
@@ -74,6 +85,40 @@ fn stager_http(port: u16, staging: PathBuf, mock: Arc<Mock>) -> Arc<update::Stag
         staging_root: s.staging_root.clone(),
         state: Default::default(),
     })
+}
+
+/// A channel with one retry, the given minimum rate over a 1 s window and the given download deadline.
+fn stager_drip(port: u16, staging: PathBuf, mock: Arc<Mock>, min_rate: u64, deadline: std::time::Duration) -> Arc<update::Stager> {
+    let mut ch = HttpChannel::new(&format!("http://127.0.0.1:{port}/foilbird-deb/"), None).unwrap();
+    ch.retries = 1;
+    ch.idle_timeout = std::time::Duration::from_secs(3);
+    ch.min_rate = min_rate;
+    ch.rate_window = std::time::Duration::from_secs(1);
+    let s = stager(PathBuf::new(), staging, "0", mock);
+    let mut policy = s.policy.clone();
+    policy.download_deadline = deadline;
+    Arc::new(update::Stager {
+        channel: Some(Arc::new(ch)),
+        channel_override: Default::default(),
+        platform: s.platform.clone(),
+        policy,
+        staging_root: s.staging_root.clone(),
+        state: Default::default(),
+    })
+}
+
+/// settle() with room for retries (up to 20 s)
+async fn settle_drip(s: &update::Stager) -> foil_agent::pb::StageStatus {
+    for _ in 0..1000 {
+        {
+            let st = s.state.lock().await;
+            if !st.busy() {
+                return st.stage.clone().unwrap();
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("stage did not settle: {:?}", s.state.lock().await.stage);
 }
 
 fn err(s: &foil_agent::pb::StageStatus) -> StageError {
@@ -127,6 +172,63 @@ async fn permanent_drop_tamper_and_foreign_key_are_refused() {
     // missing release file -> 404 is final, no retries
     assert!(mock.installs.lock().unwrap().is_empty(), "slot must not be touched");
     assert_eq!(std::fs::read_dir(root.join("staging")).unwrap().count(), 0, "staging cleaned");
+}
+
+/// F-010: one byte every 200 ms is below the minimum rate; after the retry the stage is FAILED with
+/// STAGE_ERROR_DEADLINE, staging is cleaned, nothing was enrolled or installed and the stager is free again.
+#[tokio::test]
+async fn drip_below_min_rate_fails_typed_and_frees_busy() {
+    let root = tmp("http-drip-rate");
+    let plan = Arc::new(Mutex::new(Plan::default()));
+    plan.lock().unwrap().drip.push("SHA256SUMS".into());
+    let port = serve(fixtures().join("channel"), plan.clone()).await;
+    let mock = Arc::new(Mock::default());
+    let s = stager_drip(port, root.join("staging"), mock.clone(), 1 << 20, update::DOWNLOAD_DEADLINE);
+    s.start("2").await.ok().expect("accepted");
+    let st = settle_drip(&s).await;
+    assert_eq!((st.phase, err(&st)), (StagePhase::Failed as i32, StageError::Deadline), "{st:?}");
+    assert!(st.detail.contains("below minimum rate") && st.detail.contains("(after 1 retries)"), "{st:?}");
+    let n = plan.lock().unwrap().requests.iter().filter(|r| r.0 == "SHA256SUMS").count();
+    assert_eq!(n, 2, "one attempt and one retry");
+    assert!(mock.installs.lock().unwrap().is_empty() && mock.key_ops.lock().unwrap().is_empty(), "nothing enrolled or installed");
+    assert_eq!(std::fs::read_dir(root.join("staging")).unwrap().count(), 0, "staging cleaned");
+    assert!(s.start("2").await.is_ok(), "not busy any more");
+}
+
+/// F-010: a drip that keeps above the minimum rate is ended by the download deadline: STAGE_ERROR_DEADLINE,
+/// staging cleaned, nothing enrolled or installed, the stager free again.
+#[tokio::test]
+async fn overall_deadline_fails_typed() {
+    let root = tmp("http-drip-deadline");
+    let plan = Arc::new(Mutex::new(Plan::default()));
+    plan.lock().unwrap().drip.push("SHA256SUMS".into());
+    let port = serve(fixtures().join("channel"), plan.clone()).await;
+    let mock = Arc::new(Mock::default());
+    let s = stager_drip(port, root.join("staging"), mock.clone(), 0, std::time::Duration::from_secs(2));
+    s.start("2").await.ok().expect("accepted");
+    let st = settle_drip(&s).await;
+    assert_eq!((st.phase, err(&st)), (StagePhase::Failed as i32, StageError::Deadline), "{st:?}");
+    assert!(st.detail.contains("SHA256SUMS: download deadline 2 s exceeded"), "{st:?}");
+    assert!(mock.installs.lock().unwrap().is_empty() && mock.key_ops.lock().unwrap().is_empty(), "nothing enrolled or installed");
+    assert_eq!(std::fs::read_dir(root.join("staging")).unwrap().count(), 0, "staging cleaned");
+    assert!(s.start("2").await.is_ok(), "not busy any more");
+}
+
+/// F-010: agent start removes `<v>.partial` left by an unfinished stage, keeps a staged release and `current`.
+#[test]
+fn agent_start_removes_unfinished_downloads() {
+    let root = tmp("http-partial");
+    let staging = root.join("staging");
+    for d in ["3.partial", "2", "5.partial"] {
+        std::fs::create_dir_all(staging.join(d)).unwrap();
+        std::fs::write(staging.join(d).join("SHA256SUMS"), "x").unwrap();
+    }
+    std::os::unix::fs::symlink("5.partial", staging.join("current")).unwrap();
+    let s = stager(PathBuf::new(), staging.clone(), "0", Arc::new(Mock::default()));
+    s.remove_unfinished();
+    let mut left: Vec<String> = std::fs::read_dir(&staging).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    left.sort();
+    assert_eq!(left, vec!["2", "5.partial", "current"]);
 }
 
 #[test]

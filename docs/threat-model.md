@@ -30,14 +30,16 @@ scope.
 | a broken release does not keep the node | boot counting; the agent confirms a boot only when its health checks pass; the previous release boots after the last try | — | [decision 0003](decisions/0003-boot-loop-recovery.md), [boot-assessment.md](boot-assessment.md) | T7 (harness scenario `60-t7`) |
 | `/var` is unreadable on a stolen disk | LUKS2, one TPM2 slot, PCR 7 and a signed PCR 11 policy | C | [disk-encryption.md](disk-encryption.md) | — (the harness boot check reads that `/var` is LUKS2 bound to the TPM; no test reads a stolen disk) |
 
-> **v1-alpha limitation** (fix planned for v1-alpha4): row "no RPC executes a command": a control plane's `k8s.init` is
-> passed to `kubeadm init` as given, so on a node without a role `ApplyConfig` with it is equivalent to root
-> ([api/README.md](../api/README.md#rules), "Rules").
+Row "no RPC executes a command" and a control plane's `k8s.init`: it is checked against an allowlist and rendered by
+the agent, not passed to `kubeadm init` as given (unit tests of `agent/src/kubeadm.rs`); the first control plane
+configuration of a node needs the `operator` role (`agent/tests/authz.rs`, `first_control_plane_needs_the_operator`;
+[api/README.md](../api/README.md#rules), "Rules"). This closes `k8s.init` as a way to root on the node, not every risk
+of a control plane configuration. Not covered: a controller can change registry mirrors of a configured control plane;
+later image pulls of its components come from that mirror (attacker B).
 
-> **v1-alpha limitation** (fix planned for v1-alpha4): row "`/var` is unreadable on a stolen disk": this holds for a
-> disk without its machine; with the node itself (disk and TPM together) a plain `/var` put in its place boots, its
-> configuration is applied and the TPM policy of the original `/var` is still met
-> ([disk-encryption.md](disk-encryption.md#disks-set-up-before-var-encryption)).
+> **v1-alpha limitation**: row "`/var` is unreadable on a stolen disk": this holds for a disk without its machine. With
+> physical access to the node itself (disk and TPM together), refusing a plain `/var` does not yet protect it; closing
+> this needs TPM policy changes, planned ([disk-encryption.md](disk-encryption.md#disks-set-up-before-var-encryption)).
 
 ## Container escape
 

@@ -9,7 +9,7 @@ command execution, no shell; diagnostics only through the API.
 | `foil-agent serve` | `foil-agent.service` | API on `:7443`, TLS material from `ImportCredential=agent.tls-*` (`agent.tls-cert`, `agent.tls-key`, `agent.tls-ca`) |
 | `foil-agent boot-check` | `foil-boot-check.service` | health gate before `boot-complete.target` (decision 0003); failure → reboot |
 | `foil-agent wait-time-sync` | `ExecStartPre=` of `foil-kubeadm-join.service` | first join only: wait (120 s) for a synchronized clock, else fail with the reason in `GetHealth` |
-| `foilctl … info\|health\|config\|update-status\|apply\|reboot\|collect` | — | client for diagnostics and lab tests; `collect --out FILE` writes the `EMERGENCY` dump to a 0600 file only |
+| `foilctl … info\|health\|config\|update-status\|apply\|reboot\|collect` | — | client for diagnostics and lab tests; `collect --out FILE` writes the `EMERGENCY` dump to a 0600 file only. `foilctl --help`: every command and flag (`src/cli.rs`). The command line is checked before any file is read or a connection is made: an unknown flag or command, a flag the command does not take, a missing flag it needs or a flag value the table checks is exit status 2 with the usage; a value read from a file or rejected by the node is status 1, as is a TLS, connection or RPC error |
 
 ## Authorization
 Client certificates must chain to the CA in `agent.tls-ca`. The role is the
@@ -75,7 +75,51 @@ gave `UnknownCA`): rustls checks the validity period before the chain. Either wa
 - The agent's lines carry the syslog priority of their level when its output is the journal (`<N>` prefix,
   sd-daemon(3); `agent/src/logfmt.rs`): ERROR 3, WARN 4, INFO 6. The audit lines (`WARN … denied`,
   `WARN call … DESTRUCTIVE`, rollback, reboot, raise) are priority 4: `journal --unit foil-agent.service --priority 4`
-  shows them. (Before v1-alpha3 every line of the agent was priority 6 and `--priority 4` hid them.)
+  shows them. (Before v1-alpha3 every line of the agent was priority 6 and `--priority 4` hid them.) Every text field of
+  an audit line is `key="value"`, the value escaped as a Rust Debug string (`\"`, `\\`, `\n`, `\r`, `\t`, other control
+  characters as `\u{…}`), so a value from a client stays in its field and its line; numbers and booleans are bare.
+  `expect_booted` is shown cut to 64 bytes (it is compared whole).
+
+## foilctl output (`-o table|debug|json|yaml`)
+- `table` (the default, `agent/src/table.rs`): columns aligned with spaces, upper-case headers (several words joined by
+  `-`), the first column `NODE` = the host of `--addr`, an empty value `-`, enums without their prefix (`PASS`,
+  `LUKS2_TPM2`). `health`: one row per check (`NODE NAME STATUS DETAIL`), then the row `overall` with the boot in its
+  detail; `update-status`: `NODE BOOTED STAGED PHASE CONFIRMATION MIN-VERSION`; `units`: `NODE UNIT LOAD ACTIVE SUB
+  DESCRIPTION`; `services` (= `units --profile`): `NODE SERVICE STATE HEALTH LAST-CHANGE`, the units of the node's
+  profile from the agent's one list (`profile_units` in `src/system.rs`: 10 units, 18 on k8s-worker), HEALTH the status of
+  the GetHealth check that answers for the unit, STATE `skipped` for a unit systemd skipped by a Condition
+  (`conditionSkipped`, e.g. kubeadm-init on a worker), LAST-CHANGE how long ago its state changed (`4m24s ago`,
+  relative to the client's clock; the absolute time is `stateChangeUnix` of `-o json`; unknown: `-`); `apply`, `reboot`, `rollback`, `raise`, `stage`: one row. `info` and `config` are a card of `KEY value`
+  lines, `NODE` first; `info` adds the client beside the agent (`AGENT`, `AGENT-SHA256` = `GetInfo.agent_sha256`, the
+  sha256 of the agent's binary read once at start, empty if unreadable; `CLIENT` = foilctl's version and lab features,
+  `CLIENT-SHA256`) and, when the agent's version is not foilctl's, one `WARNING: <node>: agent version … is not the
+  client version …` line on stderr in every `-o` (exit status unchanged; no other command prints it). `journal` and
+  `dmesg` print their lines as in `debug`; with `-f` they follow (`--interval S`, default 2 s, at least 1): foilctl polls
+  the agent (the journal from the second of the last printed entry, the kernel log's last entries) and prints each new
+  entry once, in order (`src/follow.rs`; no new RPC, access DIAG as without `-f`); `-o json` prints one object per entry
+  and line, `-o yaml` one document per entry. It ends on an RPC error (status 1), Ctrl-C or a closed stdout.
+  `events` (`src/events.rs`; no new RPC, access READ): foilctl polls GetInfo, GetUpdateStatus and GetHealth and prints
+  what changed, `TIME NODE EVENT DETAIL` (TIME the client's clock, UTC): `state` (the first poll, everything below in
+  one row; without `-f` the only row), `stage` (phase and target), `reboot` (another boot_id), `rollback` (RollbackInfo
+  of the new boot, or an older booted version after a reboot), `confirmation` (always after a reboot: the new boot's),
+  `health` (overall), `min-version`, `unreachable` (the agent stopped answering). With `-f` (`--interval S` as for
+  `journal`) it goes on over a reboot: while the agent does not answer (Unavailable, a deadline, a failed connection)
+  foilctl connects again after 1, 2, 4… s, at most `--backoff-max` (15 s), for at most `--timeout` (300 s) in a row, then
+  status 1 with the timeout on stderr; another error (a role, another API) ends at once. Polls are seconds apart, so
+  a short phase may not show. `-o json`: one object per event and line (`time`, `node`, `event`, `detail`), `-o yaml`
+  a document each. The layout is for people; a script reads `-o json`.
+- `debug`: the Rust Debug of the reply (`{:#?}`), as before `-o` existed; `units`, `journal` and `dmesg` keep their
+  one-line-per-item text. The test harness reads this form (it passes `-o debug`, `tests/lib/vm.sh`).
+- `json`: the reply as proto3 JSON (`agent/src/protojson.rs`): field names are the `json_name` of the .proto
+  (`bootId`, `configGeneration`), enums by name (`VAR_PROTECTION_LUKS2_TPM2`), 64-bit integers as strings, every field
+  written (an unset message or optional scalar is `null`, an empty list `[]`, an empty map `{}`), map keys sorted.
+  **Shapes:** one reply is one JSON object; a list (`units`, `journal`/`dmesg` without follow) is that same one object
+  with the list inside it (`{"units":[…]}`), never a bare array; a follow mode (a stream) prints JSON Lines, one object
+  per line.
+- `yaml`: the same tree as block YAML, one document per reply (a stream: documents separated by `---`); every string
+  double-quoted with the JSON escapes, keys bare.
+- Errors stay on stderr in every format, the same line whatever `-o` (`Error: Status { code: …, message: "…" }`);
+  `collect` takes no `-o json|yaml` (its dump goes only to `--out`).
 
 ## Updates (decision 0002)
 `StageUpdate(version)` downloads the whole release from the channel fixed in
@@ -85,6 +129,15 @@ the image into `/var/lib/foil-agent/staging/`. The channel file
 bundle) or an `http://` URL — **lab builds only**. Downloads: no exec, connect
 timeout 10 s, 30 s without data aborts an attempt, up to 3 retries (resumed
 with `Range` when the server supports it), size limit per file; 404 is final.
+The whole download of a stage (manifest, signature, release files) ends after 4 h, and an attempt that receives less
+than 64 KiB/s over 2 min is retried like a stalled one; either ends the stage `FAILED` with `STAGE_ERROR_DEADLINE`,
+staging cleaned, nothing enrolled or installed. Both are constants of the agent (`agent/src/update.rs`), not
+configuration: a channel slower than that (a 1 GiB release in 4 h is about 73 KiB/s on average) cannot be used for
+now; a configurable limit is planned. A directory channel is bounded by the deadline too, but its copy runs in a
+blocking thread the deadline does not stop: it may still write into the abandoned `<v>.partial` (and, if the same
+version is staged again before the agent restarts, into the new one). That cannot pass as a release: every file is
+hashed against the signed `SHA256SUMS` after its copy, and `foil-install@` copies the release out of the agent's reach
+and checks the copy again (signature, every hash) before anything is written.
 Retried are only an interrupted transport (refused, reset or aborted connection, end of stream before the handshake or
 the response, a connect or handshake timeout); whatever the TLS layer reports (certificate, alert, protocol) and any
 unknown error is final at once. An attacker who resets connections gains only the delay up to the retry limit: a
@@ -117,7 +170,11 @@ reboot; the raise's result). One such operation runs at a time: the same call (s
 meanwhile waits for it and gets the same answer; during a Rollback or RaiseMinVersion the other mutations (another
 operation, `StageUpdate`, `Reboot`) are refused, which never lasts longer than the operation's unit may run
 (`TimeoutStartSec`: `foil-rollback@` 2 min, `foil-var-epoch@` 5 min). An operation that may run longer must keep
-`Reboot` available. In the release build (`panic = "abort"`) a panic aborts the agent; systemd restarts it (`foil-agent.service`:
+`Reboot` available. A stage keeps `Reboot` without `expect_staged` while it downloads or verifies (nothing outside
+staging is written yet; the reboot ends the download and the next agent start removes the unfinished `<v>.partial`);
+`Reboot` with `expect_staged`, `Rollback`, `RaiseMinVersion` and another `StageUpdate` are refused then, at most until
+the download deadline. While its units enroll or install, `Reboot` is refused as well, at most for their limits
+(`foil-var-epoch@` 5 min, `foil-install@` 45 min). In the release build (`panic = "abort"`) a panic aborts the agent; systemd restarts it (`foil-agent.service`:
 `Restart=always`, `RestartSec=2`, `RestartSteps=5`, `RestartMaxDelaySec=60`, `StartLimitIntervalSec=0`: it never
 gives up, the delay between restarts grows from 2 s to 60 s) and the operation state is recovered from the ESP (below). In an unwinding build (the
 tests) a panic in the operation's task ends it as `FAILED` ("operation task panicked") and frees the slot.

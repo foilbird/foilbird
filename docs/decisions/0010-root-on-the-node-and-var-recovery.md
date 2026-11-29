@@ -35,14 +35,15 @@ the design considers, what holds against each of them, and, in the same place, w
 | `/var` is unreadable on a stolen disk | LUKS2, one TPM2 slot, policy PCR 7 + signed PCR 11 policy | C |
 | a written ESP gives no TLS material or configuration to a product build | the product agent ignores TLS material and configuration on the ESP; reading them is a lab-only feature (`agent/README.md`, "Build") | C |
 
-> **v1-alpha limitation** (fix planned for v1-alpha4): "no exec over the API": a control plane's `k8s.init` is passed to
-> `kubeadm init` as given, so on a node without a role `ApplyConfig` with it is equivalent to root
-> ([api/README.md](../../api/README.md#rules), "Rules").
+"No exec over the API" holds for a control plane's `k8s.init` too: it is checked against an allowlist and rendered by
+the agent, not passed to `kubeadm init` as given, and the first control plane configuration of a node needs the
+`operator` role. That closes `k8s.init` as a way to root on the node, not every risk of a control plane configuration:
+a controller can change registry mirrors of a configured control plane, and later image pulls of its components come
+from that mirror ([api/README.md](../../api/README.md#rules), "Rules").
 
-> **v1-alpha limitation** (fix planned for v1-alpha4): "`/var` is unreadable on a stolen disk": this holds for a disk
-> without its machine; with the node itself (disk and TPM together) a plain `/var` put in its place boots, its
-> configuration is applied and the TPM policy of the original `/var` is still met
-> ([disk-encryption.md](../disk-encryption.md#disks-set-up-before-var-encryption)).
+> **v1-alpha limitation**: "`/var` is unreadable on a stolen disk": this holds for a disk without its machine. With
+> physical access to the node itself (disk and TPM together), refusing a plain `/var` does not yet protect it; closing
+> this needs TPM policy changes, planned ([disk-encryption.md](../disk-encryption.md#disks-set-up-before-var-encryption)).
 
 ## Limits: what root on a running node can do
 
@@ -91,8 +92,9 @@ on that disk; this does not undo anything already read.
 ## `/var` recovery and TPM reset
 
 **v1-alpha:** `/var` has one TPM2 key slot and no recovery key. After a TPM reset (firmware update that clears it,
-board replacement, TPM clear) or a lost key slot, no release opens `/var`. The node stays up without `/var`, units that
-need it fail, and the only recovery is a reinstall (`docs/disk-encryption.md`, "When no token opens /var"). All node
+board replacement, TPM clear) or a lost key slot, no release opens `/var`. Without `/var` the boot check fails and the
+node reboots repeatedly, also on a committed entry (a known limitation, a fix is planned); the only recovery is a
+reinstall (`docs/disk-encryption.md`, "When no token opens /var"). All node
 state is on `/var`, so the node's configuration and identity are lost with it.
 
 **Direction for v1** (decision 0013, Z4 and Z10; not implemented):

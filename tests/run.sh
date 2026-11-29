@@ -24,6 +24,7 @@ set -uo pipefail
 . "$TESTS_DIR/lib/channel.sh"
 . "$TESTS_DIR/lib/node.sh"
 . "$TESTS_DIR/lib/steps.sh"
+. "$TESTS_DIR/lib/smoke.sh"
 
 scen_files() { ls "$TESTS_DIR"/scenarios/[0-9][0-9]-*.sh 2>/dev/null | sort; }
 if [ "${1:-}" = --list ]; then for f in $(scen_files); do b=$(basename "$f" .sh); echo "$b: $(sed -n 2p "$f" | sed 's/^# //')"; done; exit 0; fi
@@ -78,6 +79,7 @@ RESULTS=$WORK/results.txt; : > "$RESULTS"
 export WORK KEYS RESULTS IMAGE FOILCTL CHANNEL
 
 cleanup() {
+  events_stop   # a background `foilctl events -f` of node_step_ab (lib/smoke.sh) when the run ends inside it
   channel_down
   local d; for d in "$WORK"/vm/*/; do [ -d "$d" ] && vm_stop "$(basename "$d")" $([ "${KEEP:-0}" = 1 ] || echo --wipe); done
   [ "$own_keys" = 1 ] && [ "${KEEP:-0}" != 1 ] && rm -rf "$KEYS"

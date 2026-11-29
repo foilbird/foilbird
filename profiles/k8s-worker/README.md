@@ -75,6 +75,11 @@ The role is required only together with `k8s`, not always: a profile without Kub
   `UNSPECIFIED`) is loaded at boot with the role inferred the old way (`k8s.init` set = `CONTROL_PLANE`, otherwise
   `WORKER`) and a warning in the journal; `config.pb` is not rewritten (ADR 0005). `GetConfig` returns the inferred
   role; the next `ApplyConfig` must carry the role explicitly.
+- **The first control plane needs the operator.** `ApplyConfig` with `CONTROL_PLANE` on a node without a role (no
+  configuration through the API, a bridge boot, a configuration without `k8s`) is `PERMISSION_DENIED` unless the
+  caller has the `operator` role; checked after the role change above, with an audit line. Later changes of the
+  control plane need no operator, so a controller can change its registry mirrors (`NodeConfig.registries`): later
+  image pulls of its components come from that mirror (`api/README.md`, "Rules").
 - `foilctl apply` needs `--role worker|control-plane` with any `--k8s-*` flag.
 
 ## Control plane init configuration (`NodeConfig.k8s.init`)
@@ -101,6 +106,99 @@ The agent refuses an init configuration (`ApplyConfig`/`ValidateConfig`, field `
 
 This checks the configured lifetime only; whether a token is still valid is known to the cluster alone. Tokens
 created later with `kubeadm token create` follow the operator's runbook (`--ttl 2h`).
+
+**Allowlist.** Beyond these rules the text is held to an allowlist (`agent/src/kubeadm.rs`, `FIELDS`), and
+`kubeadm init` does not get the text but the agent's canonical copy of it:
+
+- the text is read in a strict YAML subset: printable ASCII, spaces for indentation, documents separated by a bare
+  `---`, block mappings and lists, one-line flow mappings and lists of scalars, plain, `'…'` or `"…"` scalars (only
+  `\"` and `\\` escaped), comments. Anchors, aliases, tags, merge keys, complex keys, block scalars (`|`, `>`),
+  multi-line values, duplicate keys, directives and `...` are refused;
+- documents: one `InitConfiguration` and one `ClusterConfiguration` (`kubeadm.k8s.io/v1beta4`), one
+  `KubeletConfiguration` (`kubelet.config.k8s.io/v1beta1`), at most one `KubeProxyConfiguration`
+  (`kubeproxy.config.k8s.io/v1alpha1`); no other kind;
+- every key path must be in the table below, with a value of its type: `true`/`false` and integers unquoted, everything
+  else a string. The type comes from the table, not from YAML (`maxPods: "110"`, `readOnly: yes`, `bindPort: 06443`
+  are refused). A path not in the table is refused (`ValidateConfig`/`ApplyConfig`: `INVALID_ARGUMENT`, field
+  `k8s.init`, the message names the path and the rule, never a value; at most 20 errors);
+- the canonical copy is one JSON object per document (JSON is YAML for kubeadm), keys in the order given, scalars typed
+  by the table. A key is added to the table only with a review like this one;
+- on a node that already is a `CONTROL_PLANE`, a `k8s.init` with the SHA-256 of the one in force is not checked against
+  the table again (kubeadm init has run with it); an init accepted before the allowlist is then rendered as stored.
+
+| path (`[]`: entries of a list) | value |
+|---|---|
+| `InitConfiguration.bootstrapTokens[].token` | [a-z0-9]{6}.[a-z0-9]{16} |
+| `InitConfiguration.bootstrapTokens[].ttl` | Go duration, whole seconds |
+| `InitConfiguration.bootstrapTokens[].usages[]` | one of: signing, authentication |
+| `InitConfiguration.bootstrapTokens[].groups[]` | one of: system:bootstrappers:kubeadm:default-node-token |
+| `InitConfiguration.bootstrapTokens[].description` | ≤128 of [A-Za-z0-9 ._-] |
+| `InitConfiguration.nodeRegistration.name` | DNS-1123 label |
+| `InitConfiguration.nodeRegistration.criSocket` | only unix:///run/containerd/containerd.sock |
+| `InitConfiguration.nodeRegistration.taints[].key` | label key |
+| `InitConfiguration.nodeRegistration.taints[].value` | label value |
+| `InitConfiguration.nodeRegistration.taints[].effect` | one of: NoSchedule, PreferNoSchedule, NoExecute |
+| `InitConfiguration.nodeRegistration.kubeletExtraArgs[].name` | one of: node-ip |
+| `InitConfiguration.nodeRegistration.kubeletExtraArgs[].value` | IP address |
+| `InitConfiguration.nodeRegistration.imagePullPolicy` | one of: Always, IfNotPresent, Never |
+| `InitConfiguration.localAPIEndpoint.advertiseAddress` | IP address |
+| `InitConfiguration.localAPIEndpoint.bindPort` | unquoted integer 1..65535 |
+| `InitConfiguration.timeouts.controlPlaneComponentHealthCheck` | Go duration, whole seconds |
+| `InitConfiguration.timeouts.kubeletHealthCheck` | Go duration, whole seconds |
+| `InitConfiguration.timeouts.kubernetesAPICall` | Go duration, whole seconds |
+| `InitConfiguration.timeouts.etcdAPICall` | Go duration, whole seconds |
+| `InitConfiguration.timeouts.tlsBootstrap` | Go duration, whole seconds |
+| `InitConfiguration.timeouts.discovery` | Go duration, whole seconds |
+| `ClusterConfiguration.clusterName` | DNS-1123 label |
+| `ClusterConfiguration.kubernetesVersion` | v1.<minor>.<patch> |
+| `ClusterConfiguration.controlPlaneEndpoint` | host or host:port |
+| `ClusterConfiguration.imageRepository` | only registry.k8s.io |
+| `ClusterConfiguration.encryptionAlgorithm` | one of: RSA-2048, RSA-3072, RSA-4096, ECDSA-P256, ECDSA-P384 |
+| `ClusterConfiguration.certificateValidityPeriod` | Go duration, whole seconds |
+| `ClusterConfiguration.caCertificateValidityPeriod` | Go duration, whole seconds |
+| `ClusterConfiguration.networking.podSubnet` | CIDR, or two comma-separated |
+| `ClusterConfiguration.networking.serviceSubnet` | CIDR, or two comma-separated |
+| `ClusterConfiguration.networking.dnsDomain` | DNS name |
+| `ClusterConfiguration.apiServer.certSANs[]` | DNS name or IP |
+| `ClusterConfiguration.apiServer.extraArgs[].name` | one of: audit-policy-file, audit-log-path, audit-log-maxsize, audit-log-maxbackup, audit-log-maxage, audit-log-compress |
+| `ClusterConfiguration.apiServer.extraArgs[].value` | [A-Za-z0-9._/-] ≤256; by name: audit-policy-file = the image policy, audit-log-path under /var/log/kubernetes/, maxsize/maxbackup/maxage whole numbers, compress true/false |
+| `ClusterConfiguration.apiServer.extraVolumes[].name` | DNS-1123 label |
+| `ClusterConfiguration.apiServer.extraVolumes[].hostPath` | /usr/lib/foilbird/kubernetes/audit-policy.yaml, /usr/lib/foilbird/kubernetes, or under /var/log/kubernetes; hostPath = mountPath |
+| `ClusterConfiguration.apiServer.extraVolumes[].mountPath` | /usr/lib/foilbird/kubernetes/audit-policy.yaml, /usr/lib/foilbird/kubernetes, or under /var/log/kubernetes; hostPath = mountPath |
+| `ClusterConfiguration.apiServer.extraVolumes[].readOnly` | unquoted true/false |
+| `ClusterConfiguration.apiServer.extraVolumes[].pathType` | one of: File, Directory, DirectoryOrCreate |
+| `ClusterConfiguration.etcd.local.serverCertSANs[]` | DNS name or IP |
+| `ClusterConfiguration.etcd.local.peerCertSANs[]` | DNS name or IP |
+| `ClusterConfiguration.dns.disabled` | unquoted true/false |
+| `ClusterConfiguration.proxy.disabled` | unquoted true/false |
+| `KubeletConfiguration.shutdownGracePeriod` | Go duration, whole seconds |
+| `KubeletConfiguration.shutdownGracePeriodCriticalPods` | Go duration, whole seconds |
+| `KubeletConfiguration.maxPods` | unquoted integer 1..1000 |
+| `KubeletConfiguration.systemReserved.cpu` | quantity (digits + m/k/M/G/T/Ki/Mi/Gi/Ti) |
+| `KubeletConfiguration.systemReserved.memory` | quantity (digits + m/k/M/G/T/Ki/Mi/Gi/Ti) |
+| `KubeletConfiguration.systemReserved.ephemeral-storage` | quantity (digits + m/k/M/G/T/Ki/Mi/Gi/Ti) |
+| `KubeletConfiguration.systemReserved.pid` | quantity (digits + m/k/M/G/T/Ki/Mi/Gi/Ti) |
+| `KubeletConfiguration.kubeReserved.cpu` | quantity (digits + m/k/M/G/T/Ki/Mi/Gi/Ti) |
+| `KubeletConfiguration.kubeReserved.memory` | quantity (digits + m/k/M/G/T/Ki/Mi/Gi/Ti) |
+| `KubeletConfiguration.kubeReserved.ephemeral-storage` | quantity (digits + m/k/M/G/T/Ki/Mi/Gi/Ti) |
+| `KubeletConfiguration.kubeReserved.pid` | quantity (digits + m/k/M/G/T/Ki/Mi/Gi/Ti) |
+| `KubeletConfiguration.evictionHard.memory.available` | quantity or NN% |
+| `KubeletConfiguration.evictionHard.nodefs.available` | quantity or NN% |
+| `KubeletConfiguration.evictionHard.nodefs.inodesFree` | quantity or NN% |
+| `KubeletConfiguration.evictionHard.imagefs.available` | quantity or NN% |
+| `KubeletConfiguration.evictionHard.imagefs.inodesFree` | quantity or NN% |
+| `KubeletConfiguration.evictionHard.pid.available` | quantity or NN% |
+| `KubeletConfiguration.clusterDNS[]` | IP address |
+| `KubeletConfiguration.clusterDomain` | DNS name |
+| `KubeletConfiguration.serverTLSBootstrap` | unquoted true/false |
+| `KubeProxyConfiguration.mode` | one of: iptables, nftables, ipvs |
+| `KubeProxyConfiguration.clusterCIDR` | CIDR, or two comma-separated |
+Everything else is refused, among it: `extraArgs` of the controller manager, scheduler and etcd, other kube-apiserver
+flags and volumes, `extraEnvs`, `etcd.external`, `etcd.local.dataDir`, `certificatesDir`, `patches`, `skipPhases`,
+`certificateKey`, `dryRun`, `ignorePreflightErrors`, `featureGates`, and every other `KubeletConfiguration` key
+(authentication, authorization, `staticPodPath`, `readOnlyPort`, `containerRuntimeEndpoint`, …). `kubernetesVersion` is
+checked for its form only; that it matches the image's kubeadm is the operator's (kubeadm refuses an unsupported
+skew).
 
 ## Graceful node shutdown
 
@@ -154,8 +252,8 @@ with canary Secrets and a structural count of every Secret event in the log; the
 keeps values out, so a raised level for another resource type needs the same review. The log is a file on the persistent
 `/var`, rotated by kube-apiserver (100 MB, 5 compressed backups, 7 days). The operator's `ClusterConfiguration`
 (`k8s.init`) turns it on, and the agent refuses a control plane `k8s.init` without it (above): the policy file and the
-log path are required, the policy must be the image's. The agent checks the operator's configuration and does not
-rewrite it: `k8s.init` is the operator's kubeadm text, passed to `kubeadm init` as given. A different audit policy
+log path are required, the policy must be the image's. The agent checks the operator's configuration against the
+allowlist (above) and gives `kubeadm init` its canonical copy, with the same content; it adds nothing. A different audit policy
 (another level for some resource) is an image change with the same review as this one, not an operator setting.
 
 ```yaml

@@ -33,10 +33,11 @@ fresh installation, and never on a node that already has `/var`. Sizes and label
 3. No RPC carries a command, a script, a file path, a binary or a URL; network locations are typed parts. The agent
    uses privileged mechanisms of the node internally (systemd, the update tooling); none of them is reachable as such
    through the API.
-
-   > **v1-alpha limitation** (fix planned for v1-alpha4): a control plane's `k8s.init` is passed to `kubeadm init` as
-   > given, so on a node without a role `ApplyConfig` with it is equivalent to root
-   > ([api/README.md](../api/README.md#rules), "Rules").
+   For a control plane's `k8s.init` this holds too: it is checked against an allowlist and rendered by the agent, not
+   passed to `kubeadm init` as given, and the first control plane configuration of a node needs the `operator` role.
+   That closes `k8s.init` as a way to root on the node, not every risk of a control plane configuration: a controller
+   can change registry mirrors of a configured control plane, and later image pulls of its components come from that
+   mirror ([api/README.md](../api/README.md#rules), "Rules").
 4. Configuration is one typed `NodeConfig`: `ValidateConfig`, then `ApplyConfig` with the expected generation
    ([decision 0005](decisions/0005-config-schema-and-application.md)). The applied configuration is rendered into
    `/run`, so it is rebuilt from `/var` on every boot.

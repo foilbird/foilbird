@@ -16,7 +16,9 @@ the extra tree `poc-checks/tree` (`poc-checks/README.md`).
 
 `tools/lab-gate` fails on a build that carries lab-only code: the agent features `lab-crash-points` and
 `esp-bridge-tls`, `foil-var-epoch` built with `-DFOILBIRD_VAR_EPOCH_LAB`, or a PoC boot check (`foil-poc-check`,
-`/usr/lib/foil-poc-check`), shipped or pulled in by a unit directory, a preset or a dependency. It checks an agent dist (`--dist`), an image tree (`--root`) or the `/usr` partition image of a
+`/usr/lib/foil-poc-check`), shipped or pulled in by a unit directory, a preset or a dependency, a drop-in of
+`foil-install@`/`foil-rollback@` (`tests/overlays/lab-slow-esp`), or the plain `/var` allowance
+`/usr/lib/foilbird/lab-plain-var` (`tests/overlays/lab-plain-var`, `docs/disk-encryption.md`). It checks an agent dist (`--dist`), an image tree (`--root`) or the `/usr` partition image of a
 build (`--usr-image out/<V>/foilbird-deb_<V>.usr-x86-64.raw`, needs `fsck.erofs`); exit 0 product, 1 lab code, 2 bad input.
 `build-image.sh` runs it on every image it builds (`<output dir>/lab-gate.txt`): a product build fails on lab code; a lab
 build is marked `--lab` and fails if the gate finds none.

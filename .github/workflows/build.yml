@@ -2,7 +2,8 @@
 # Reproducible build from public sources on a clean runner (docs/reproducible-build.md).
 #
 # Runs only on a push to a ci/build-try-* branch, and only for a commit that carries a build-try-* tag: the build is "by tag"
-# (`git describe --exact-match`), a commit without one fails. One job: build and tests stay in it; no upload, no cache
+# (`git describe --exact-match`), a commit without one fails. A ci/check-* branch runs the stage check on the commit of the
+# branch as it is (no tag). One job: build and tests stay in it; no upload, no cache
 # between jobs, no secrets, no third-party actions (run: steps only), read-only token used only to fetch the commit.
 # STAGE selects how far the job goes:
 #   selfcheck  the agent built for real on the pinned toolchain (agent/rust-toolchain.toml): --install-tools,
@@ -11,6 +12,11 @@
 #              (by building the slot initrd), facts about third-party keys
 #   gate       the publication rules (oss step) and the errexit invariant of ci/run-stage.sh (tests/ci/run-stage-errexit.sh)
 #              only: no build, a few minutes
+#   check      branch ci/check-* only (no tag, no stage from this file): the publication rules, the errexit invariant,
+#              bash -n of every tracked *.sh, the harness's offline check selftest (tests/lib/check_selftest.sh), the
+#              static check of the .proto (api/tools/check_proto.py, test_check_proto.sh) and the agent step (cargo
+#              test x3 --locked and build-release); no mkosi, no host packages, no image; the job's ceiling is its
+#              timeout-minutes below
 #   lock       first fetch of every pinned third-party file into an empty cache (apt-pin.py, fetch-upstream.py), the
 #              lock files written from the verified chain (apt-pin.py lock, fetch-upstream.py lock) and printed into the
 #              summary, verify + refusal probes against them; then the job FAILS ON PURPOSE: the locks are reviewed and
@@ -50,7 +56,7 @@ name: build
 
 on:
   push:
-    branches: [ "ci/build-try-*", "ci/harness-try-*" ]
+    branches: [ "ci/build-try-*", "ci/harness-try-*", "ci/check-*" ]
 
 permissions:
   contents: read
@@ -67,9 +73,9 @@ defaults:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 330
+    timeout-minutes: ${{ startsWith(github.ref_name, 'ci/check-') && 60 || 330 }}
     steps:
-      - name: Source (this commit and its build-try or harness-try tag)
+      - name: Source (this commit and its build-try or harness-try tag, or on ci/check-* the commit only)
         timeout-minutes: 5
         env:
           TOKEN: ${{ github.token }}
@@ -80,17 +86,20 @@ jobs:
           auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
           git -c http.extraHeader="AUTHORIZATION: basic $auth" fetch -q --depth 1 origin "$GITHUB_SHA"
           # the stage of the harness gate comes from the branch (ci/harness-try-*: always harness, tag harness-try-*), so the
-          # commit built is the commit merged; ci/build-try-* takes STAGE from this file and never runs harness
+          # commit built is the commit merged; ci/build-try-* takes STAGE from this file and never runs harness; ci/check-*:
+          # always check, no tag (the commit of the branch is checked as it is)
           case "$GITHUB_REF_NAME:$STAGE" in
             ci/harness-try-*:*) tp=harness-try; echo "STAGE=harness" >> "$GITHUB_ENV" ;;
+            ci/check-*:*) tp=; echo "STAGE=check" >> "$GITHUB_ENV" ;;
             ci/build-try-*:harness) echo "STAGE harness on branch $GITHUB_REF_NAME: harness runs only on ci/harness-try-*" | tee -a "$GITHUB_STEP_SUMMARY"; exit 1 ;;
+            ci/build-try-*:check) echo "STAGE check on branch $GITHUB_REF_NAME: check runs only on ci/check-*" | tee -a "$GITHUB_STEP_SUMMARY"; exit 1 ;;
             *) tp=build-try ;;
           esac
           echo "CI_REF=$GITHUB_REF_NAME" >> "$GITHUB_ENV"
-          git -c http.extraHeader="AUTHORIZATION: basic $auth" fetch -q --depth 1 origin "+refs/tags/$tp-*:refs/tags/$tp-*" || true
+          [ -z "$tp" ] || git -c http.extraHeader="AUTHORIZATION: basic $auth" fetch -q --depth 1 origin "+refs/tags/$tp-*:refs/tags/$tp-*" || true
           git checkout -q "$GITHUB_SHA"
-          echo "CI_TAG_GLOB=$tp-*" >> "$GITHUB_ENV"
-          cd .. && CI_TMP=$RUNNER_TEMP CI_SUMMARY=$GITHUB_STEP_SUMMARY CI_REF=$GITHUB_REF_NAME CI_TAG_GLOB="$tp-*" src/ci/run-stage.sh step tag
+          echo "CI_TAG_GLOB=${tp:+$tp-*}" >> "$GITHUB_ENV"
+          cd .. && CI_TMP=$RUNNER_TEMP CI_SUMMARY=$GITHUB_STEP_SUMMARY CI_REF=$GITHUB_REF_NAME CI_TAG_GLOB="${tp:+$tp-*}" src/ci/run-stage.sh step tag
 
       - name: Publication rules without a word list (tests/compliance/oss-gate.py, gitleaks-gate.sh; before any build)
         timeout-minutes: 5
@@ -105,13 +114,28 @@ jobs:
         run: CI_TMP=$RUNNER_TEMP CI_SUMMARY=$GITHUB_STEP_SUMMARY src/ci/run-stage.sh step preflight
 
       - name: Errexit invariant of ci/run-stage.sh (tests/ci/run-stage-errexit.sh, no build)
-        if: env.STAGE == 'gate' || env.STAGE == 'selfcheck'
+        if: env.STAGE == 'gate' || env.STAGE == 'selfcheck' || env.STAGE == 'check'
         timeout-minutes: 10
         run: CI_TMP=$RUNNER_TEMP CI_SUMMARY=$GITHUB_STEP_SUMMARY src/ci/run-stage.sh step errexit
 
+      - name: Shell syntax (bash -n of every tracked *.sh, no build)
+        if: env.STAGE == 'check'
+        timeout-minutes: 5
+        run: CI_TMP=$RUNNER_TEMP CI_SUMMARY=$GITHUB_STEP_SUMMARY src/ci/run-stage.sh step shsyntax
+
+      - name: Harness check selftest (tests/lib/check_selftest.sh, offline samples, no guest, no build)
+        if: env.STAGE == 'check'
+        timeout-minutes: 5
+        run: CI_TMP=$RUNNER_TEMP CI_SUMMARY=$GITHUB_STEP_SUMMARY src/ci/run-stage.sh step selftest
+
+      - name: API static check (api/tools/check_proto.py and test_check_proto.sh, no build)
+        if: env.STAGE == 'check'
+        timeout-minutes: 5
+        run: CI_TMP=$RUNNER_TEMP CI_SUMMARY=$GITHUB_STEP_SUMMARY src/ci/run-stage.sh step proto
+
       - name: Agent on the pinned toolchain (install-tools, cargo test x3, build-release)
         id: agent
-        if: env.STAGE == 'selfcheck' || env.STAGE == 'cp' || env.STAGE == 'gpu' || env.STAGE == 'harness' || startsWith(github.ref_name, 'ci/harness-try-')
+        if: env.STAGE == 'selfcheck' || env.STAGE == 'cp' || env.STAGE == 'gpu' || env.STAGE == 'harness' || env.STAGE == 'check' || startsWith(github.ref_name, 'ci/harness-try-')
         continue-on-error: true
         timeout-minutes: 90
         run: CI_TMP=$RUNNER_TEMP CI_SUMMARY=$GITHUB_STEP_SUMMARY src/ci/run-stage.sh step agent
@@ -122,7 +146,7 @@ jobs:
         run: CI_TMP=$RUNNER_TEMP CI_SUMMARY=$GITHUB_STEP_SUMMARY src/ci/run-stage.sh step disk
 
       - name: Host packages and mkosi (pinned commit)
-        if: (env.STAGE != 'lock' && env.STAGE != 'gate') || startsWith(github.ref_name, 'ci/harness-try-')
+        if: (env.STAGE != 'lock' && env.STAGE != 'gate' && env.STAGE != 'check') || startsWith(github.ref_name, 'ci/harness-try-')
         timeout-minutes: 10
         run: CI_TMP=$RUNNER_TEMP CI_SUMMARY=$GITHUB_STEP_SUMMARY src/ci/run-stage.sh step host
 
@@ -132,7 +156,7 @@ jobs:
         run: CI_TMP=$RUNNER_TEMP CI_SUMMARY=$GITHUB_STEP_SUMMARY src/ci/run-stage.sh step snapshot
 
       - name: Third-party repository keys (facts, offline analysis of the published key files)
-        if: env.STAGE != 'gate' || startsWith(github.ref_name, 'ci/harness-try-')
+        if: (env.STAGE != 'gate' && env.STAGE != 'check') || startsWith(github.ref_name, 'ci/harness-try-')
         timeout-minutes: 5
         run: CI_TMP=$RUNNER_TEMP CI_SUMMARY=$GITHUB_STEP_SUMMARY src/ci/run-stage.sh step keyfacts
 
@@ -164,7 +188,7 @@ jobs:
         run: CI_TMP=$RUNNER_TEMP CI_SUMMARY=$GITHUB_STEP_SUMMARY src/ci/run-stage.sh step harness_test
 
       - name: Result
-        if: always() && (env.STAGE == 'selfcheck' || env.STAGE == 'cp' || env.STAGE == 'gpu' || env.STAGE == 'harness' || startsWith(github.ref_name, 'ci/harness-try-'))
+        if: always() && (env.STAGE == 'selfcheck' || env.STAGE == 'cp' || env.STAGE == 'gpu' || env.STAGE == 'harness' || env.STAGE == 'check' || startsWith(github.ref_name, 'ci/harness-try-'))
         run: |
           echo "agent step: ${{ steps.agent.outcome }}" | tee -a "$GITHUB_STEP_SUMMARY"
           [ "${{ steps.agent.outcome }}" = success ] || { echo "AGENT FAIL: fix it forward in agent/ before any other change to agent/"; exit 1; }

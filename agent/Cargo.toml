@@ -49,6 +49,8 @@ zbus = { version = "6.3.0", default-features = false, features = ["tokio"] }
 
 [dev-dependencies]
 rcgen = "0.14.10"
+# tests only (agent/tests/foilctl.rs reads `foilctl -o json`); already in Cargo.lock, no new crate
+serde_json = "1.0.154"
 
 [build-dependencies]
 prost-reflect = "0.16.5"

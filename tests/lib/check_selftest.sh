@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Offline samples of the health rules of lib/check.sh (health_summary, health_verdict, clock_pending); no guest, no
 # image. Samples are in the format of `foilctl reader health`. Run: bash tests/lib/check_selftest.sh (exit 0 = all PASS).
+# Format = `foilctl -o debug` (lib/vm.sh ctl passes it explicitly). CI: the selftest step of the stage check (ci/run-stage.sh).
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 die() { echo "selftest: $*" >&2; exit 2; }
@@ -78,7 +79,7 @@ case_ "time-synced Fail (wait timed out), --no-ntp-ok" $d/blocked 1 reject nowai
 pc() { total=$((total + 1)); printf '%s\n' "${@:3}" > $d/$1; local g; g=$(prev_failed_starts $d/$1)
   if [ "$g" = "$2" ]; then echo "PASS prev_failed_starts $1: $g"; else failed=$((failed + 1)); echo "FAIL prev_failed_starts $1: $g, want $2"; fi; }
 J1='2026-11-22T03:01:10Z <3> systemd[1]: Failed to start foil-config.service - Render node configuration (foilbird).'
-JA='2026-11-22T03:17:03Z <6> foil-agent[542]:  WARN rolled back from=3 to="1" reason=3: 3 boot attempts failed; Failed to start foil-config.service - Render node configuration (foilbird). | ERROR boot-check FAIL foil-config'
+JA='2026-11-22T03:17:03Z <6> foil-agent[542]:  WARN rolled back from="3" to="1" reason="3: 3 boot attempts failed; Failed to start foil-config.service - Render node configuration (foilbird). | ERROR boot-check FAIL foil-config"'
 JO='2026-11-22T03:05:00Z <3> systemd[777]: Failed to start foo.service'
 JF='2026-11-22T03:05:01Z <3> systemd[1]: Failed to start x[777]: forged identifier'
 pc pid1 1 "$J1"

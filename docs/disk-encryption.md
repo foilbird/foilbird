@@ -12,7 +12,7 @@ Status: proof of concept, `images/debian/mkosi`. Covers the TPM-bound `/var` and
 | Policy | PCR 7 (Secure Boot state, literal) **and** PCR 11 (UKI contents and boot phase) through a policy **signed** by the PCR key. Any UKI whose `.pcrsig` is signed by that key unlocks `/var`; a different signer does not |
 | PCR key | separate from the Secure Boot db key; the build passes it (`--sign-expected-pcr-key=`, `--sign-expected-pcr-certificate=`) and puts its public half at `/usr/lib/foilbird/pcr-key.pem`. Without these options mkosi signs PCR 11 with the Secure Boot key |
 | Unlock | `foil-var-unlock.service` (only if the var partition holds LUKS2): `cryptsetup open --token-only --token-id N` for N = 0…7, then `test -b /dev/mapper/var`. No prompt, no fallback |
-| Mount | `var.mount` from `/dev/disk/foilbird/var-fs` (udev, `61-foil-var.rules`): the opened dm-crypt device, or a plain ext4 var partition. If an encrypted `/var` does not open, `var-fs` never appears and `var.mount` fails; `local-fs.target` only wants it, so the node stays up without `/var` ("When no token opens /var"): no temporary or plain `/var` |
+| Mount | `var.mount` from `/dev/disk/foilbird/var-fs` (udev, `61-foil-var.rules`): the opened dm-crypt device, or (lab builds only, "Disks set up before /var encryption") a plain ext4 var partition; a product image refuses a plain one (`foil-var-plain-refused.service`). If an encrypted `/var` does not open, `var-fs` never appears and `var.mount` fails, the boot check fails `var-mounted` and the node reboots repeatedly ("When no token opens /var"): no temporary or plain `/var` |
 | State | `foilbird-var:luks-tpm2` or `foilbird-var:plain` is measured into PCR 15 (`systemd-pcrextend`); the agent reports `var_protection` |
 
 ### Pitfalls (keep these)
@@ -76,36 +76,42 @@ booted key can open it, the booted UKI carries PCR 11 signatures of its own key 
 
 ## Disks set up before /var encryption
 
-`systemd-repart` never re-encrypts an existing partition (`Encrypt=` applies to partitions it creates). A node whose
-`/var` was created plain keeps it plain after an A/B update to an image with TPM-bound `/var`: udev links the plain
-partition as `var-fs`, the unlock unit is skipped, PCR 15 gets `foilbird-var:plain`, the agent reports `NONE`.
+`systemd-repart` never re-encrypts an existing partition (`Encrypt=` applies to partitions it creates).
 
-**Known limitation:** a plain `/var` stays plain for good; encryption comes only with a reinstall (no in-place
-migration in the PoC). The live test node set up before this change has a plain `/var`.
+**A product image refuses a plain `/var`.** A var partition that holds ext4 gets `disk/foilbird/var-plain-refused`
+instead of `var-fs` (`61-foil-var.rules`); `foil-var-plain-refused.service` fails with a line on the console and in the
+journal, `var.mount` fails at once (it requires that unit), and the node behaves as when no token opens `/var`
+(below): the boot check fails `var-mounted` and the node reboots repeatedly; the agent does not start, so the reason is
+shown on the console only.
+
+Only a lab build accepts a plain `/var`: built with the extra tree `tests/overlays/lab-plain-var`
+(`/usr/lib/foilbird/lab-plain-var`; `tools/lab-gate` reports it as lab-only, so it needs `build-image.sh --lab`). Then
+udev links the plain partition as `var-fs`, the unlock unit is skipped, PCR 15 gets `foilbird-var:plain`, the agent
+reports `NONE`. A plain `/var` stays plain for good; encryption comes only with a reinstall (no in-place migration).
+A lab build that needs a plain `/var` adds `--extra-tree tests/overlays/lab-plain-var` (`tools/build-all.sh`).
 
 The agent reports the state in `GetInfo.var_protection` (`LUKS2_TPM2` | `NONE` | `OTHER` | `UNSPECIFIED`, from the dm
 UUID of the `/var` block device).
 
 Risk: with offline access to the disk, an attacker can reformat an encrypted var partition as ext4 with their own
-content; the node then boots it as a plain `/var`. The image cannot tell this from a legacy node. It is caught by policy:
-the controller admits `NONE` only for an explicit allow list of legacy nodes, and a node that reported `LUKS2_TPM2`
-before and `NONE` now is an incident, not a migration. PCR 15 makes the state visible to remote attestation.
+content. A product image refuses it (above). A controller should still admit `NONE` only for an explicit allow list of
+lab nodes: a node that reported `LUKS2_TPM2` before and `NONE` now is an incident, not a migration. PCR 15 makes the
+state visible to remote attestation.
 
-> **v1-alpha limitation** (fix planned for v1-alpha4): "`/var` is unreadable on a stolen disk" (threat model, attacker
-> C) holds for a disk without its machine. With physical access to the node itself (disk and TPM together) an attacker
-> can replace the encrypted `/var` by a plain ext4 partition with their own content, as above, and it is not inert: the
-> node boots it as a plain `/var` (`var_protection` `NONE`) and applies the configuration stored on it
-> (`/var/lib/foil-agent/config.pb`: the cluster to join, registries, hosts, update channel), so it runs what the
-> attacker's cluster schedules, which is root on the node. The key policy of the original `/var` is PCR 7 and a signed
-> PCR 11; the `/var` state goes to PCR 15 only, so on that boot the policy is still met and the key of a kept copy of
-> the original `/var` can be unsealed. The policy check above detects this only afterwards, and needs a controller.
+> **v1-alpha limitation**: "`/var` is unreadable on a stolen disk" (threat model, attacker C) holds for a disk without
+> its machine. With physical access to the node itself (disk and TPM together), refusing a plain `/var` does not yet
+> protect it; closing this needs TPM policy changes, planned.
 
 ## When no token opens /var (open question)
 
-Seen after a TPM reset (QEMU, swtpm state removed): no release opens `/var`, there is no recovery key. `foil-repart`
-does not recreate the partition (it exists), `var.mount` fails, but `local-fs.target` only wants it, so the node stays
-up without `/var` (units that need `/var` fail); on a committed entry nothing reboots. Without re-arm (decision 0003, amendment) a committed release is not
-counted, so the node stays on it without `/var` (with re-arm it ended in the recovery entry). Proposed policy for nodes whose `/var` is disposable (k8s-worker): when every token fails on every release,
+There is no recovery key, and `foil-repart` does not recreate the partition (it exists). When `/var` is not opened or
+is refused, `var.mount` does not start, the boot check fails `var-mounted` and the node reboots repeatedly, also on a
+committed entry (seen with a refused plain `/var`, v1-alpha4). The agent does not start without `/var`, so the reason
+is shown on the console only. This is a known limitation; a fix is planned.
+
+Seen on an earlier build after a TPM reset (QEMU, swtpm state removed): no release opened `/var`.
+
+Proposed policy for nodes whose `/var` is disposable (k8s-worker): when every token fails on every release,
 recreate `/var` (data lost, the node re-registers), visible through `var_protection` and an agent event. Not decided,
 not implemented.
 

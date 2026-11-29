@@ -11,13 +11,15 @@
 # Stages (what each does: the header of .github/workflows/build.yml):
 #   selfcheck  preflight tag oss errexit agent host snapshot keyfacts initrd
 #   gate       preflight tag oss errexit                            (the publication rules and the errexit invariant only)
+#   check      preflight tag oss errexit shsyntax selftest proto agent result  (branch ci/check-*, no tag: the gates,
+#              bash -n, the harness's offline check selftest, the static check of the .proto, the agent)
 #   lock       preflight tag oss keyfacts lock                      (fails on purpose: the locks are reviewed and committed)
 #   cp | gpu   preflight tag oss agent disk host snapshot keyfacts image  (image only after a passing agent step)
 #   harness    preflight tag oss agent disk host snapshot keyfacts image harness_rel harness_test  (the harness gate:
 #              make test STRICT=1 against releases 1-4 built in the job; tag harness-try-*)
 #   offline    as cp or gpu (NL_OFFLINE_VARIANT, cp by default; NL_PKGCACHE: mkosi's package cache), then offline_bundle
 #              offline_probes offline_clean offline_net offline_build offline_compare (ci/offline.sh), all of that variant
-# Steps: preflight tag oss errexit agent disk host snapshot keyfacts initrd lock image harness_rel harness_test offline_* result
+# Steps: preflight tag oss errexit shsyntax selftest proto agent disk host snapshot keyfacts initrd lock image harness_rel harness_test offline_* result
 # Every step runs in a process of its own (`bash ci/run-stage.sh __step <name>`, started by run_step): a step body called
 # from `"step_x" || rc=$?` (or under if/&&/!) runs with errexit ignored - its own `set -e` would do nothing (bash(1)) - so
 # a step never runs inside such a context; what a step decides on is still read explicitly (rc, PIPESTATUS, exit).
@@ -28,11 +30,12 @@
 # Environment (the CI maps its own variables onto these; nothing CI-specific below):
 #   CI_TMP        work directory outside the tree (required): agent dist, cache, logs, mkosi, output
 #   CI_SUMMARY    file the summary lines are appended to (default: $CI_TMP/summary.md)
-#   STAGE         gate | selfcheck | lock | cp | gpu | harness | offline (the agent, image and harness steps read it;
+#   STAGE         gate | selfcheck | check | lock | cp | gpu | harness | offline (the agent, image and harness steps read it;
 #                 offline builds its online image as NL_OFFLINE_VARIANT: cp or gpu, cp when unset)
-#   CI_TAG_GLOB   the tag the commit must carry, the build is "by tag" (default build-try-*; harness: harness-try-*)
+#   CI_TAG_GLOB   the tag the commit must carry, the build is "by tag" (default build-try-*; harness: harness-try-*; check: none)
 #   CI_REF        the branch being built: a ci/harness-try-* branch is always STAGE=harness (the stage of the harness gate
-#                 comes from the branch, so the commit built is the commit merged)
+#                 comes from the branch, so the commit built is the commit merged); a ci/check-* branch is always
+#                 STAGE=check, on the commit of the branch, no tag
 #   CI_GIT_AUTH   optional git -c http.extraHeader value for fetching the history (oss step: old-hashes rule); without
 #                 it the remote's own credentials are used
 #   CI_OWN        owner/repository of the remote, for the own-names rule (default: from the origin URL)
@@ -89,6 +92,8 @@ DEBIAN_IMAGE=${DEBIAN_IMAGE:-debian:trixie@sha256:9c6e381421d0f48d1b8133e573f33c
 STAGE=${STAGE:-}
 case ${CI_REF:-} in
   ci/harness-try-*) STAGE=harness; CI_TAG_GLOB=${CI_TAG_GLOB:-harness-try-*}; export CI_TAG_GLOB ;;
+  # a ci/check-* branch is always the stage check, on the commit of the branch as it is (no tag)
+  ci/check-*) STAGE=check ;;
   # the CI branch names before build-try / harness-try / offline-try: refused, never read as a stage
   ci/o[0-9]*-*) echo "run-stage.sh: CI branch $CI_REF has an old name (ci/build-try-*, ci/harness-try-*, ci/offline-try-*)" >&2; exit 2 ;;
 esac
@@ -154,6 +159,9 @@ PY
 step_tag() (
 set -eo pipefail
 cd "$TOP"
+if [ "${STAGE:-}" = check ]; then   # no tag: the commit of the ci/check-* branch as it is
+  echo "check of ${CI_REF:-?} = $(git rev-parse HEAD) ($(git log -1 --format=%s)), no tag" | tee -a "$SUM"; exit 0
+fi
 glob=${CI_TAG_GLOB:-build-try-*}
 tag=$(git describe --exact-match --tags --match "$glob" HEAD 2>/dev/null) || {
   echo "BUILD BY TAG: $(git rev-parse HEAD) has no $glob tag" | tee -a "$SUM"; exit 1; }
@@ -187,6 +195,40 @@ cd "$TOP"
 r=0; pipe_rc "$T/errexit.txt" bash tests/ci/run-stage-errexit.sh || r=$?
 { echo '```'; cat "$T/errexit.txt"; echo '```'; } >> "$SUM"
 [ $r = 0 ] || { echo "ERREXIT STEP FAIL: tests/ci/run-stage-errexit.sh rc=$r" | tee -a "$SUM"; exit 1; }
+)
+
+# bash -n of every tracked *.sh (git ls-files), no build: one FAIL line per file that does not parse
+step_shsyntax() (
+set -eo pipefail
+cd "$TOP"
+n=0; bad=0
+while IFS= read -r f; do
+  n=$((n + 1))
+  bash -n "$f" 2> "$T/shsyntax.err" || { bad=$((bad + 1)); echo "SHSYNTAX FAIL $f: $(head -n 1 "$T/shsyntax.err")" | tee -a "$SUM"; }
+done < <(git ls-files -z -- '*.sh' | tr '\0' '\n')
+echo "SHSYNTAX $([ $bad = 0 ] && echo PASS || echo FAIL) files=$n failed=$bad" | tee -a "$SUM"
+[ $bad = 0 ]
+)
+
+# the offline samples of the harness's boot-check rules (tests/lib/check_selftest.sh: no guest, no image, no build)
+step_selftest() (
+set -eo pipefail
+cd "$TOP"
+r=0; pipe_rc "$T/selftest.txt" bash tests/lib/check_selftest.sh || r=$?
+{ echo '```'; tail -n 1 "$T/selftest.txt"; echo '```'; } >> "$SUM"
+[ $r = 0 ] || { echo "SELFTEST FAIL: tests/lib/check_selftest.sh rc=$r" | tee -a "$SUM"; exit 1; }
+)
+
+# the static check of the API (api/tools/check_proto.py on api/proto) and its own test (api/tools/test_check_proto.sh:
+# the negative fixture, the frozen Discovery, the MCP level filter); no build
+step_proto() (
+set -eo pipefail
+cd "$TOP"
+r=0; pipe_rc "$T/proto.txt" python3 -I api/tools/check_proto.py || r=$?
+t=0; pipe_rc -a "$T/proto.txt" sh api/tools/test_check_proto.sh || t=$?
+{ echo '```'; grep -E '^check_proto:|^T8 ' "$T/proto.txt" || true; echo '```'; } >> "$SUM"
+echo "PROTO $([ $r = 0 ] && [ $t = 0 ] && echo PASS || echo FAIL) check_proto=$r test_check_proto=$t" | tee -a "$SUM"
+[ $r = 0 ] && [ $t = 0 ]
 )
 
 # host facts: kernel, user namespaces (never fails)
@@ -262,18 +304,26 @@ A+=("$DK_AGENT")
 "${A[@]}" sh -c 'rustup show active-toolchain || rustup toolchain install' > "$T/agent-rustup.log" 2>&1 ||
   { tail -n 20 "$T/agent-rustup.log"; echo "AGENT FAIL agent: rustup toolchain install in the container" | tee -a "$SUM"; exit 1; }   # rust-toolchain.toml: 1.100.0 + musl target
 line="$line rustc $("${A[@]}" rustc --version | cut -d' ' -f2-)"
+# the time of each part, one line each (AGENT <part> <seconds>): what of the step's minutes goes where
+part() { echo "AGENT $1 $(( $(date +%s) - t0 ))" | tee -a "$SUM"; }
+t0=$(date +%s)
 [ $fail = 1 ] || "${A[@]}" ./build-release.sh --install-tools > "$T/agent-tools.log" 2>&1 || { fail=1; tail -n 30 "$T/agent-tools.log"; }
+part install-tools
 line="$line; install-tools rc=$fail"
 tests='"" esp-bridge-tls lab-crash-points'; [ "${STAGE:-}" = harness ] && tests=   # harness: the dist only, its tests run in the build stages
 eval "set -- $tests"
 for f in "$@"; do
+  t0=$(date +%s)
   "${A[@]}" cargo test --release --locked --no-fail-fast ${f:+--features $f} > "$T/test_${f:-product}.log" 2>&1; rc=$?
+  part "test-${f:-product}"
   p=$(grep -ho '[0-9]* passed' "$T/test_${f:-product}.log" | awk '{s+=$1} END{print s+0}')
   q=$(grep -ho '[0-9]* failed' "$T/test_${f:-product}.log" | awk '{s+=$1} END{print s+0}')
   line="$line; test ${f:-product} rc=$rc passed=$p failed=$q"
   [ $rc = 0 ] || { fail=1; grep -E '^test .* FAILED|panicked|error(\[|:)' "$T/test_${f:-product}.log" | head -n 20; }
 done
+t0=$(date +%s)
 "${A[@]}" env OUT="$T/dist" ./build-release.sh > "$T/agent-release.log" 2>&1; rc=$?
+part build-release
 [ $rc = 0 ] || { fail=1; tail -n 30 "$T/agent-release.log"; }
 line="$line; build-release rc=$rc"
 # the toolchain actually installed, with the dist: build-all.sh records it in the build manifest (input param lines)
@@ -727,12 +777,13 @@ run_stage() { # run_stage <stage>: the steps of build.yml for that stage, in ord
   local s rc=0 order
   case $1 in
     gate)      order="preflight tag oss errexit" ;;
+    check)     order="preflight tag oss errexit shsyntax selftest proto agent result" ;;
     selfcheck) order="preflight tag oss errexit agent host snapshot keyfacts initrd result" ;;
     lock)      order="preflight tag oss keyfacts lock" ;;
     cp|gpu)    order="preflight tag oss agent disk host snapshot keyfacts image result" ;;
     harness)   order="preflight tag oss agent disk host snapshot keyfacts image harness_rel harness_test result" ;;
     offline)   order="preflight tag oss agent disk host snapshot keyfacts image offline_bundle offline_probes offline_clean offline_net offline_build offline_compare result" ;;
-    *) echo "run-stage.sh: unknown stage $1 (gate|selfcheck|lock|cp|gpu|harness|offline)" >&2; return 2 ;;
+    *) echo "run-stage.sh: unknown stage $1 (gate|selfcheck|check|lock|cp|gpu|harness|offline)" >&2; return 2 ;;
   esac
   STAGE=$1; export STAGE
   # shared host: a hosts file with an NVIDIA 0.0.0.0 line left from before fails the stage here, before any change
@@ -779,6 +830,6 @@ case ${1:-} in
   __step) n=${2:?step name}; declare -F "step_$n" >/dev/null || { echo "run-stage.sh: unknown step $n" >&2; exit 2; }; "step_$n"; exit $? ;;
   # tests/ci/run-stage-errexit.sh only: one checked helper of the image step on its own (no build)
   __fn) case ${2:-} in nvidia_offline|provenance_summary) f=$2; shift 2; "$f" "$@"; exit $? ;; *) echo "run-stage.sh: __fn nvidia_offline|provenance_summary" >&2; exit 2 ;; esac ;;
-  gate|selfcheck|lock|cp|gpu|harness|offline) run_stage "$1" ;;
+  gate|selfcheck|check|lock|cp|gpu|harness|offline) run_stage "$1" ;;
   *) awk 'NR > 1 && !/^#/ {exit} NR > 1' "$0"; exit 2 ;;
 esac

@@ -71,7 +71,7 @@ where
         ("ApplyConfig", code(c.apply_config(pb::ApplyConfigRequest { config: None, expected_generation: 0 }).await)),
         ("StageUpdate", code(c.stage_update(pb::StageUpdateRequest { target: Some(pb::Version { image_version: "../bad".into() }) }).await)),
         ("GetUpdateStatus", code(c.get_update_status(pb::GetUpdateStatusRequest {}).await)),
-        ("ListUnits", code(c.list_units(pb::ListUnitsRequest { failed_only: true }).await)),
+        ("ListUnits", code(c.list_units(pb::ListUnitsRequest { failed_only: true, profile_only: false }).await)),
         ("ReadJournal", code(c.read_journal(pb::ReadJournalRequest { boot: 1, limit: 1, ..Default::default() }).await)),
         ("ReadKernelLog", code(c.read_kernel_log(pb::ReadKernelLogRequest { boot: 1, limit: 1, ..Default::default() }).await)),
         ("CollectDiagnostics", code(c.collect_diagnostics(pb::CollectDiagnosticsRequest { boot: 1, max_entries: 1 }).await)),

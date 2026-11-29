@@ -210,9 +210,9 @@ where
         match decide(&method, leaf.as_deref(), obo.clone()) {
             Ok(caller) => {
                 if caller.level == AccessLevel::Read {
-                    tracing::info!(method = %method, cn = %caller.common_name, roles = %caller.roles(), on_behalf_of = obo.as_deref().unwrap_or("-"), "call");
+                    tracing::info!(method = ?method, cn = ?caller.common_name, roles = ?caller.roles(), on_behalf_of = obo.as_deref().unwrap_or("-"), "call");
                 } else {
-                    tracing::warn!(target: "audit", method = %method, level = caller.level.as_str_name(), cn = %caller.common_name, roles = %caller.roles(), on_behalf_of = obo.as_deref().unwrap_or("-"), "call");
+                    tracing::warn!(target: "audit", method = ?method, level = caller.level.as_str_name(), cn = ?caller.common_name, roles = ?caller.roles(), on_behalf_of = obo.as_deref().unwrap_or("-"), "call");
                 }
                 req.extensions_mut().insert(caller);
                 // the clone that was polled ready serves this call
@@ -222,7 +222,7 @@ where
             }
             Err(st) => {
                 let cn = leaf.as_deref().and_then(cert_facts).map(|f| f.common_name).unwrap_or_else(|| "-".into());
-                tracing::warn!(target: "audit", method = %method, cn = %cn, on_behalf_of = obo.as_deref().unwrap_or("-"), denied = %st.message(), "denied");
+                tracing::warn!(target: "audit", method = ?method, cn = ?cn, on_behalf_of = obo.as_deref().unwrap_or("-"), denied = ?st.message(), "denied");
                 let resp = st.into_http::<RB>();
                 Box::pin(async move { Ok(resp) })
             }

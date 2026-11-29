@@ -309,7 +309,7 @@ pub fn evaluate(paths: &Paths, image_id: &str, booted: &str, boot_id: &str, now_
                     reason.push_str(": ");
                     reason.push_str(&g("reason"));
                 }
-                reason.truncate(1024);
+                crate::text::clip_to(&mut reason, 1024);
                 let r = RollbackInfo {
                     from: Some(Version { image_version: g("from") }),
                     to: Some(Version { image_version: booted.to_string() }),
@@ -318,7 +318,7 @@ pub fn evaluate(paths: &Paths, image_id: &str, booted: &str, boot_id: &str, now_
                     attempts: 0,
                     detected_unix: now_unix as i64,
                 };
-                tracing::warn!(target: "audit", from = %g("from"), to = booted, reason = %r.reason, "rolled back by operator");
+                tracing::warn!(target: "audit", from = ?g("from"), to = booted, reason = ?r.reason, "rolled back by operator");
                 store(paths, &r);
                 let _ = std::fs::remove_file(paths.state_dir.join(PENDING));
                 return Some(r);
@@ -350,7 +350,7 @@ pub fn evaluate(paths: &Paths, image_id: &str, booted: &str, boot_id: &str, now_
                 reason.push_str("; ");
                 reason.push_str(&fails.join(" | "));
             }
-            reason.truncate(1024);
+            crate::text::clip_to(&mut reason, 1024);
             let r = RollbackInfo {
                 from: Some(Version { image_version: want.clone() }),
                 to: Some(Version { image_version: booted.to_string() }),
@@ -359,7 +359,7 @@ pub fn evaluate(paths: &Paths, image_id: &str, booted: &str, boot_id: &str, now_
                 attempts,
                 detected_unix: now_unix as i64,
             };
-            tracing::warn!(target: "audit", from = %want, to = booted, reason = %r.reason, "rolled back");
+            tracing::warn!(target: "audit", from = ?want, to = booted, reason = ?r.reason, "rolled back");
             store(paths, &r);
             let _ = std::fs::remove_file(paths.state_dir.join(PENDING));
             return Some(r);

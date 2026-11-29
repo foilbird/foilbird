@@ -97,13 +97,19 @@ the only non-Pass, non-Skipped check may be `time-synced` with no NTP servers co
 the first join; `allowed=time-synced:pending-first-join`). Scenarios after ApplyConfig pass `--ntp` in the config (the
 product path, as the k8s runs do) and require health `Pass` without exceptions; a clock not yet synchronized (`Warn` or
 that `Pending`) is waited for up to `TIME_SYNC_WAIT` (180 s) and FAILs after it. Offline samples of these rules:
-`tests/lib/check_selftest.sh`.
+`tests/lib/check_selftest.sh` (a step of the CI stage check).
 
 ## Writing a scenario
 
 A scenario is `scenarios/NN-<name>.sh` defining `scenario_<name>` (dashes become underscores). It uses
 [`lib/vm.sh`](lib/vm.sh) (`vm_start`, `vm_stop`, `vm_wait_api`, `vm_wait_serial`, `vm_boot_id`, `vm_wait_new_boot`,
-`ctl <node> <role> <foilctl args>`), `boot_check` and `res <node> <check> PASS|FAIL|SKIP <detail>`. A scenario on the
+`ctl <node> <role> <foilctl args>`, always with `-o debug`: every parser of the harness reads that format, whatever
+foilctl's default; the one exception is [`lib/smoke.sh`](lib/smoke.sh), which checks that default once per run: `config`
+`cli-health`, `cli-info`, `cli-services`, `follow-cpu` (CPU of the guest during `journal -f --interval 2`, at most
+`CPU_MAX_PCT` % of a core, default 5) and `ab` `cli-events` (`foilctl events -f` across the A/B stage and reboot;
+`events -f` polls every `--interval` s, so a state shorter than the interval can be missed: the reboot waits up to
+15 s for the row `stage STAGED`)),
+`boot_check` and `res <node> <check> PASS|FAIL|SKIP <detail>`. A scenario on the
 configured node calls `channel_need` and `node_ensure <previous step>` first ([`lib/node.sh`](lib/node.sh)). A guest reboots inside
 the same QEMU process, so updates, rollbacks and boot assessment run as on hardware; `vm_stop --wipe` makes the next
 `vm_start` a new machine.

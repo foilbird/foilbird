@@ -18,6 +18,8 @@
 #                         preset, or a dependency (Wants=, Requires=, ...) of another unit naming foil-poc-check
 #   lab-slow-esp          any drop-in of foil-install@ or foil-rollback@ (tests/overlays/lab-slow-esp: a 90 s pause,
 #                         the ESP idle-timeout proof); the product image has none
+#   lab-plain-var         /usr/lib/foilbird/lab-plain-var (tests/overlays/lab-plain-var): a plain ext4 /var is mounted
+#                         instead of refused (61-foil-var.rules); the product image accepts only the TPM-bound /var
 # Every binary must be recognized (its usage string; for esp-bridge-tls exactly one of the lab string and the product
 # witness), so that a missing, renamed or foreign file is an error, not a silent pass. Not covered: a kernel command line
 # (systemd.wants=) in a UKI.
@@ -103,12 +105,19 @@ slowesp() {   # slowesp ROOT
   [ $n -gt 0 ] || ok "$r: no drop-in of foil-install@/foil-rollback@"
 }
 
+# the plain /var allowance: the product image has none (61-foil-var.rules refuses a plain var partition without it)
+plainvar() {   # plainvar ROOT
+  checked=$((checked + 1)); f=$1/usr/lib/foilbird/lab-plain-var
+  if [ -e "$f" ] || [ -L "$f" ]; then hit "$f: plain /var allowed (lab: tests/overlays/lab-plain-var)"; else ok "$1: no plain /var allowance"; fi
+}
+
 root() {   # root DIR
   r=${1%/}; [ -d "$r/usr" ] || die "$r has no usr/"
   agent "$r/usr/bin/foil-agent"
   var_epoch "$r/usr/libexec/foil-var-epoch"
   poc_check "$r"
   slowesp "$r"
+  plainvar "$r"
 }
 
 [ $# -gt 0 ] || die "nothing to check (see the header of this script)"

@@ -52,14 +52,17 @@ library, no NVIDIA package cache. Images with NVIDIA components are built by eac
 - A node needs a usable, unique SMBIOS system UUID: the machine-id is derived from it on every boot
   ([docs/image-policy.md](../image-policy.md)).
 
-**Security limits** (fix planned for v1-alpha4)
+**Security limits** (addressed in v1-alpha4, see each item)
 - **v1-alpha limitation:** a control plane's `k8s.init` is passed to `kubeadm init` as given, so on a node without a
-  role `ApplyConfig` with it is equivalent to root ([api/README.md](../../api/README.md#rules), "Rules").
+  role `ApplyConfig` with it is equivalent to root ([api/README.md](../../api/README.md#rules), "Rules"). Fixed in
+  v1-alpha4, see [v1-alpha4.md](v1-alpha4.md).
 - **v1-alpha limitation:** "`/var` is unreadable on a stolen disk" holds for a disk without its machine, not for the
   node itself (disk and TPM together) ([disk-encryption.md](../disk-encryption.md#disks-set-up-before-var-encryption)).
+  Partly fixed in v1-alpha4 (a product image refuses a plain `/var`); what remains: [v1-alpha4.md](v1-alpha4.md).
 - **v1-alpha limitation:** `Reboot` and `Rollback` with a `reason` longer than 200 bytes whose 200th byte falls inside a
   multi-byte (non-ASCII) character stop the agent; systemd restarts it after about 2 s (the delay grows to 60 s on
-  repeats). The call does not take effect. Keep reasons short or ASCII.
+  repeats). The call does not take effect. Keep reasons short or ASCII. Fixed in v1-alpha4, see
+  [v1-alpha4.md](v1-alpha4.md).
 
 **API and compatibility**
 - The node agent API (`foilbird.agent.v1alpha1`) may change incompatibly in any later alpha. Agent and `foilctl` must

@@ -1,0 +1,3 @@
+# Lab builds only (tests/overlays/lab-plain-var; tools/lab-gate reports it): with this file 61-foil-var.rules mounts a
+# var partition that holds plain ext4 as /var instead of refusing it, for a lab node set up before /var encryption.
+# A product image never carries it (docs/disk-encryption.md, "Disks set up before /var encryption").

@@ -4,6 +4,7 @@
 # foilctl output (an RPC error prints as `Error: Status { code: <Code>, message: "<text>", ... }`, GetUpdateStatus as
 # `{:#?}` of the reply). The comma after the code is optional: lib/steps.sh extracts `code: X` and `message: "..."` and
 # joins them with a space (a required comma would fail a negative probe although the agent answered as expected).
+# Format = `foilctl -o debug` (lib/vm.sh ctl passes it explicitly); the stderr of a refusal does not depend on -o.
 # Source: agent/src/server.rs and api/proto/foilbird/agent/v1alpha1/agent.proto. Status per pattern: "source" = read from the
 # code, "run" = also seen verbatim from a node in a run of this harness (scenarios 20-70). Change a pattern only
 # together with its status.

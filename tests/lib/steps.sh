@@ -14,14 +14,19 @@ BASE_VERSION=${BASE_VERSION:-1}
 # step_release_needed <V>: the channel lists release V, else one FAIL line
 step_release_needed() { channel_has "$1" && return 0; res "$NODE" "release-$1" FAIL "release $1 not in CHANNEL $CHANNEL"; return 1; }
 
-# A/B: stage AB_VERSION, reboot with --expect-staged; booted AB_VERSION, Confirmed, the agent's audit line
+# A/B: stage AB_VERSION, reboot with --expect-staged; booted AB_VERSION, Confirmed, the agent's audit line; `foilctl
+# events -f` follows the same stage and reboot from before the stage (cli-events, lib/smoke.sh; no reboot of its own;
+# the reboot waits up to 15 s for its row stage STAGED, events -f polls once a second)
 node_step_ab() {
   local v=$AB_VERSION p; step_release_needed "$v" || return 1
+  events_start "$NODE"
   p=$(node_stage "$v")
-  [ "$p" = Staged ] || { res "$NODE" stage FAIL "release $v: phase=${p:-none}"; return 1; }
+  [ "$p" = Staged ] || { events_stop; res "$NODE" stage FAIL "release $v: phase=${p:-none}"; return 1; }
   res "$NODE" stage PASS "Staged $v"
-  node_reboot ab controller --expect-staged "$v" --reason "harness: A/B $BASE_VERSION->$v" reboot || return 1
+  events_wait_staged
+  node_reboot ab controller --expect-staged "$v" --reason "harness: A/B $BASE_VERSION->$v" reboot || { events_stop; return 1; }
   boot_check "$NODE" ab --version "$v" --usrhash "$(node_want_usrhash "$v")"
+  events_check "$NODE"
   local a; a=$(ctl "$NODE" controller --unit foil-agent.service --limit 2000 journal | audit_confirmed "$v" | cut -c1-200)
   [ -n "$a" ] && res "$NODE" audit PASS "$a" || res "$NODE" audit FAIL "no 'update confirmed version=$v' in the foil-agent journal"
   [ "$(node_booted)" = "$v" ] && node_set_state ab

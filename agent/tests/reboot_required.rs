@@ -68,21 +68,22 @@ async fn r10_reboot_required_against_the_booted_section() {
     assert_eq!(booted_k8s, server::k8s_fingerprint(a.k8s.as_ref()));
     let state = State { generation: 2, config: Some(a.clone()), source: pb::ConfigSource::Api, booted_k8s };
 
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    // bound now and served as is: no window in which a parallel test could take the port
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
     let mock = std::sync::Arc::new(common::Mock::default());
     let stager = common::stager(common::fixtures().join("channel"), root.join("staging"), "0", mock);
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let srv = tokio::spawn({
         let (paths, tls) = (paths.clone(), tls.clone());
         async move {
-            server::run(paths, state, stager, None, format!("127.0.0.1:{port}").parse().unwrap(), &tls, async {
+            server::run_incoming(paths, state, stager, None, l, &tls, async {
                 let _ = rx.await;
             })
             .await
             .unwrap()
         }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let (ccrt, ckey) = leaf(&issuer, "client", Some("controller"), ExtendedKeyUsagePurpose::ClientAuth);
     let ctls = ClientTlsConfig::new().ca_certificate(Certificate::from_pem(&ca_pem)).identity(Identity::from_pem(ccrt, ckey)).domain_name("localhost");
     let ch = Channel::from_shared(format!("https://127.0.0.1:{port}")).unwrap().tls_config(ctls).unwrap().connect().await.unwrap();

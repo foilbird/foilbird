@@ -166,6 +166,7 @@ fn stager(paths: &Paths) -> Arc<update::Stager> {
                     .unwrap_or_default(),
             ),
             max_file: 8 << 30,
+            download_deadline: update::DOWNLOAD_DEADLINE,
             booted_epoch: osr.get("FOILBIRD_PCR_EPOCH").and_then(|e| e.parse().ok()),
             var_luks2: system::var_protection() == pb::VarProtection::Luks2Tpm2,
         },
@@ -183,6 +184,7 @@ async fn serve(paths: &Paths, args: &[String]) -> Res {
         tokio::select! { _ = term.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
     };
     let st = stager(paths);
+    st.remove_unfinished();
     let (p, id, booted) = (paths.clone(), st.policy.image_id.clone(), st.policy.booted.clone());
     let rb = tokio::task::spawn_blocking(move || {
         let boot_id = system::read_trim("/proc/sys/kernel/random/boot_id");

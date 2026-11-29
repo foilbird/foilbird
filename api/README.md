@@ -9,15 +9,27 @@
   Enforced by `tools/check_proto.py` (acceptance test T8; `tools/test_check_proto.sh`
   also checks a negative fixture).
 
-  > **v1-alpha limitation** (fix planned for v1-alpha4): the control plane's `k8s.init` (`K8sConfig.init`) is a kubeadm
-  > `InitConfiguration` and `ClusterConfiguration` document passed to `kubeadm init` as given. The agent checks only
-  > what the image requires of it: `kubeadm.k8s.io/v1beta4`, the image's kube-apiserver audit policy with the audit log
-  > on `/var`, the kubelet shutdown settings and the bootstrap token ttl. Everything else in it is not restricted, among
-  > it `extraArgs`, `extraVolumes` (host paths) and `imageRepository`. A client whose role may call `ApplyConfig` (not
-  > only `operator`) can therefore make a node that has no role yet a control plane running static pods and host mounts
-  > of its choice: on such a node that is equivalent to root. The boundary is who is issued a certificate of such a
-  > role. The role of a configured node cannot change and `kubeadm init` runs once. T8 checks field names and types; it
-  > cannot see inside this text.
+  The control plane's `k8s.init` (`K8sConfig.init`) is kubeadm text, but not passed on as given: the agent reads it in
+  a strict YAML subset, accepts only the paths of an allowlist, each with a value of the type and rule the allowlist
+  names, and `kubeadm init` gets the agent's canonical copy rendered from what was checked (JSON documents), not the
+  text ([profiles/k8s-worker/README.md](../profiles/k8s-worker/README.md), "Control plane init configuration"; the
+  table is `FIELDS` in `agent/src/kubeadm.rs`). Refused, among the rest: `extraArgs` other than the audit flags (and the
+  kubelet's `node-ip`), `extraVolumes` other than the audit mounts, `extraEnvs`, other host paths (`certificatesDir`,
+  `etcd.local.dataDir`, `patches`), an external etcd, another `imageRepository`, `skipPhases`, feature gates, and the
+  kubelet's authentication, authorization and static pod settings. T8 checks field names and types; the allowlist is
+  checked by the agent's unit tests.
+
+  The first `CONTROL_PLANE` configuration of a node that has no role yet (no configuration through the API, a bridge
+  boot, a configuration without `k8s`) needs the `operator` role: `ApplyConfig` from `configurer` or `controller` is
+  `PERMISSION_DENIED` and an audit line, nothing is written. They may still configure a `WORKER` and change a node that
+  already is a control plane: its role cannot change and `kubeadm init` runs once. On such a node, a `k8s.init` with the
+  SHA-256 of the one in force (the one `GetConfig` shows) is not checked against the allowlist again, so a configuration
+  accepted before the allowlist can still be changed elsewhere (NTP, registries); a changed `k8s.init` is checked in
+  full.
+
+  The allowlist and the operator boundary close `k8s.init` as a way to root on the node; they do not make a control
+  plane configuration safe as a whole. Not covered: a controller (or configurer) can change registry mirrors
+  (`NodeConfig.registries`) of a configured control plane; later image pulls of its components come from that mirror.
 - Network locations are typed parts, never URLs: `endpoint` (`host[:port]`) + `prefix`
   (path, `[A-Za-z0-9._~/-]`, no `..`) + `ca_pem`. The scheme is fixed by the field (always
   https for `UpdateChannel`, `RegistryMirror`), so plain http, user info, query and fragment
@@ -71,7 +83,7 @@ read only these files.
 | `node.hostname` | `NodeConfig.hostname` | host name, one line |
 | `node.network` | `NodeConfig.network.interfaces[0]` | systemd-networkd `.network`, same as the bridge. The agent also installs every interface as `/run/systemd/network/50-foil-<index>.network`; with one interface (the PoC case) both are identical |
 | `k8s.join` | `NodeConfig.k8s` | kubeadm `JoinConfiguration` YAML (`kubeadm.k8s.io/v1beta4`): `discovery.bootstrapToken.{apiServerEndpoint,token,caCertHashes}`, `nodeRegistration.name` = hostname. Mode 0600. |
-| `k8s.init` | `K8sConfig.init` | control plane v0 (`NodeConfig.role` = `NODE_ROLE_CONTROL_PLANE`; the join fields are for `NODE_ROLE_WORKER`): kubeadm `InitConfiguration` + `ClusterConfiguration` (`kubeadm.k8s.io/v1beta4`) as given by the operator. Mode 0600. |
+| `k8s.init` | `K8sConfig.init` | control plane v0 (`NodeConfig.role` = `NODE_ROLE_CONTROL_PLANE`; the join fields are for `NODE_ROLE_WORKER`): the agent's canonical copy of the operator's kubeadm `InitConfiguration` + `ClusterConfiguration` (`kubeadm.k8s.io/v1beta4`) + `KubeletConfiguration` (+ `KubeProxyConfiguration`), one JSON document each, after the allowlist (`profiles/k8s-worker/README.md`, "Control plane init configuration"). Mode 0600. |
 | `k8s.ca.crt`, `k8s.ca.key` | `K8sConfig.cluster_ca_crt`, `cluster_ca_key` | the operator's cluster CA (with `init` only); the key 0600. `foil-kubeadm-init.service` copies them to `/etc/kubernetes/pki` before `kubeadm init`. `GetConfig` returns `init`, the key and the token only as SHA-256 |
 | `k8s.node-labels` | `K8sConfig.node_labels` | `key=value` joined by `,`, sorted by key |
 | `k8s.node-taints` | `K8sConfig.node_taints` | `key=value:Effect` joined by `,` (`NoSchedule`, `PreferNoSchedule`, `NoExecute`) |

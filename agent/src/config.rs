@@ -92,7 +92,7 @@ pub fn valid_hostname(s: &str) -> bool {
         && !s.ends_with('-')
 }
 
-fn valid_dns_name(s: &str) -> bool {
+pub(crate) fn valid_dns_name(s: &str) -> bool {
     !s.is_empty() && s.len() <= 253 && s.split('.').all(|l| {
         !l.is_empty()
             && l.len() <= 63
@@ -111,7 +111,7 @@ fn valid_ifname(s: &str) -> bool {
     !s.is_empty() && s.len() <= 15 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
-fn parse_cidr(s: &str) -> Option<(IpAddr, u8)> {
+pub(crate) fn parse_cidr(s: &str) -> Option<(IpAddr, u8)> {
     let (a, p) = s.split_once('/')?;
     let ip: IpAddr = a.parse().ok()?;
     if p.is_empty() || p.len() > 3 || !p.bytes().all(|b| b.is_ascii_digit()) {
@@ -320,6 +320,14 @@ pub fn valid_label_name(s: &str, allow_empty: bool) -> bool {
 }
 
 pub fn validate(c: &NodeConfig) -> Vec<ConfigError> {
+    validate_in_force(c, None)
+}
+
+/// `validate` against the configuration in force (ApplyConfig, ValidateConfig). One exception (F-012, K13b): on a node
+/// whose role is already CONTROL_PLANE, a k8s.init whose SHA-256 equals the one in force is not checked against the
+/// allowlist (`crate::kubeadm`): kubeadm init has run with it, it is not run again, and a configuration accepted before
+/// the allowlist stays appliable (NTP, registries…). The other checks of k8s.init stay. A changed init is checked in full.
+pub fn validate_in_force(c: &NodeConfig, in_force: Option<&NodeConfig>) -> Vec<ConfigError> {
     let mut v = V(Vec::new());
     if c.schema != SCHEMA {
         v.err("schema", format!("unsupported schema {}, expected {SCHEMA}", c.schema));
@@ -340,7 +348,7 @@ pub fn validate(c: &NodeConfig) -> Vec<ConfigError> {
     }
     validate_role(&mut v, c);
     if let (Some(k), Ok(r @ (NodeRole::Worker | NodeRole::ControlPlane))) = (&c.k8s, NodeRole::try_from(c.role)) {
-        validate_k8s(&mut v, k, r);
+        validate_k8s(&mut v, k, r, init_in_force(c, in_force));
     }
     if let Some(u) = &c.update_channel {
         validate_update_channel(&mut v, u);
@@ -443,7 +451,21 @@ fn has_join(k: &K8sConfig) -> bool {
     !k.api_server_endpoint.is_empty() || k.bootstrap_token.as_ref().is_some_and(|t| !t.value.is_empty()) || !k.ca_cert_hashes.is_empty()
 }
 
-fn validate_k8s_init(v: &mut V, k: &K8sConfig) {
+/// The k8s.init of `c` is the one kubeadm init ran with: the configuration in force has the role CONTROL_PLANE (also a
+/// role inferred for a persisted config without one) and an init of the same SHA-256, and `c` keeps that role.
+pub fn init_in_force(c: &NodeConfig, in_force: Option<&NodeConfig>) -> bool {
+    let sha = |c: &NodeConfig| {
+        c.k8s.as_ref().and_then(|k| k.init.as_ref()).filter(|i| !i.value.is_empty()).map(|i| Sha256::digest(i.value.as_bytes()))
+    };
+    match in_force {
+        Some(o) if role(o) == NodeRole::ControlPlane && role(c) == NodeRole::ControlPlane => {
+            matches!((sha(o), sha(c)), (Some(a), Some(b)) if a == b)
+        }
+        _ => false,
+    }
+}
+
+fn validate_k8s_init(v: &mut V, k: &K8sConfig, in_force: bool) {
     if has_join(k) {
         v.err("k8s.api_server_endpoint", "join fields (api_server_endpoint, bootstrap_token, ca_cert_hashes) are for a WORKER, not a CONTROL_PLANE");
     }
@@ -466,6 +488,13 @@ fn validate_k8s_init(v: &mut V, k: &K8sConfig) {
         if let Err(e) = check_apiserver_audit(init) {
             v.err("k8s.init", e);
         }
+        // F-012: every path within the allowlist, in the YAML subset (crate::kubeadm); not for the init in force
+        let allowlist = if in_force { Ok(()) } else { crate::kubeadm::canonical(init).map(drop) };
+        if let Err(es) = allowlist {
+            for e in es {
+                v.err("k8s.init", e);
+            }
+        }
     }
     match parse_ca_pem(&k.cluster_ca_crt) {
         Ok(c) if c.len() == 1 => {}
@@ -481,7 +510,7 @@ fn validate_k8s_init(v: &mut V, k: &K8sConfig) {
 
 /// A Go duration of the kubelet configuration (`60s`, `1m`, `1m30s`, `"20s"`), in whole seconds; `None` for
 /// anything else (fractions, ms/us/ns, a sign, garbage).
-fn go_duration_secs(s: &str) -> Option<u64> {
+pub(crate) fn go_duration_secs(s: &str) -> Option<u64> {
     let s = s.trim().trim_matches('"');
     if s == "0" {
         return Some(0);
@@ -764,9 +793,9 @@ fn check_bootstrap_ttl(init: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_k8s(v: &mut V, k: &K8sConfig, role: NodeRole) {
+fn validate_k8s(v: &mut V, k: &K8sConfig, role: NodeRole, init_in_force: bool) {
     if role == NodeRole::ControlPlane {
-        validate_k8s_init(v, k);
+        validate_k8s_init(v, k, init_in_force);
         validate_labels_taints(v, k);
         return;
     }
@@ -900,8 +929,15 @@ pub fn render(c: &NodeConfig) -> Vec<(&'static str, String, bool)> {
         out.push((NODE_NETWORK, render_network(i), false));
     }
     if let Some(k) = c.k8s.as_ref().filter(|_| is_control_plane(c)) {
+        // kubeadm gets the canonical copy rendered from the checked tree, not the text (F-012). An init accepted
+        // before the allowlist that is outside it is rendered as stored: kubeadm init has run with it (ApplyConfig
+        // takes it again only unchanged on a CONTROL_PLANE, `init_in_force`; any other init passes the allowlist).
         let init = k.init.as_ref().map(|i| i.value.clone()).unwrap_or_default();
-        out.push((K8S_INIT, if init.ends_with('\n') { init } else { init + "\n" }, true));
+        let init = crate::kubeadm::canonical(&init).unwrap_or_else(|_| {
+            tracing::warn!("k8s.init (the init in force, accepted before the allowlist) is outside the allowlist: rendered as stored");
+            if init.ends_with('\n') { init.clone() } else { init.clone() + "\n" }
+        });
+        out.push((K8S_INIT, init, true));
         out.push((K8S_CA_CRT, parse_ca_pem(&k.cluster_ca_crt).map(|d| pem_encode(&d)).unwrap_or_default(), false));
         let key = k.cluster_ca_key.as_ref().map(|x| x.value.trim().to_string() + "\n").unwrap_or_default();
         out.push((K8S_CA_KEY, key, true));
@@ -1654,6 +1690,37 @@ mod tests {
         assert!(!get(K8S_CA_CRT).unwrap().2 && get(K8S_CA_CRT).unwrap().1.starts_with("-----BEGIN CERTIFICATE-----"));
         assert!(get(K8S_CA_KEY).unwrap().1.contains("PRIVATE KEY-----"));
         assert_eq!(secret_values(&c), vec!["abcdef.0123456789abcdef".to_string()]);
+    }
+
+    /// K13b (c): on a node that already is a CONTROL_PLANE, an init with the SHA-256 of the one in force skips the
+    /// allowlist (kubeadm init ran with it); a changed init, another role in force or no config in force: checked.
+    #[test]
+    fn init_in_force_skips_the_allowlist_only_unchanged_on_a_control_plane() {
+        let mut old = cp_sample();
+        let init = old.k8s.as_ref().unwrap().init.as_ref().unwrap().value.replace(
+            "pathType: DirectoryOrCreate}\n---",
+            "pathType: DirectoryOrCreate}\ncontrollerManager:\n  extraArgs:\n  - {name: bind-address, value: 0.0.0.0}\n---",
+        );
+        old.k8s.as_mut().unwrap().init.as_mut().unwrap().value = init.clone();
+        let outside = |es: &[ConfigError]| es.iter().any(|e| e.field == "k8s.init" && e.message.contains("controllerManager"));
+        assert!(outside(&validate(&old)), "outside the allowlist: {:?}", validate(&old));
+        // the same init, another NTP server: valid against the config in force
+        let mut new = old.clone();
+        new.time = Some(crate::pb::TimeConfig { servers: vec!["192.0.2.123".into()] });
+        assert_eq!(validate_in_force(&new, Some(&old)), vec![]);
+        assert!(init_in_force(&new, Some(&old)));
+        // a changed init (one more byte) is checked in full
+        new.k8s.as_mut().unwrap().init.as_mut().unwrap().value = init.clone() + "\n";
+        assert!(outside(&validate_in_force(&new, Some(&old))));
+        // no config in force, or one without the role CONTROL_PLANE: checked
+        let mut new = old.clone();
+        assert!(outside(&validate_in_force(&new, None)));
+        let mut worker = sample();
+        worker.k8s.as_mut().unwrap().init = old.k8s.as_ref().unwrap().init.clone();
+        assert!(outside(&validate_in_force(&new, Some(&worker))));
+        // the other checks of k8s.init stay: a missing CA is refused even with the init in force
+        new.k8s.as_mut().unwrap().cluster_ca_crt.clear();
+        assert!(validate_in_force(&new, Some(&old)).iter().any(|e| e.field == "k8s.cluster_ca_crt"));
     }
 
     #[test]

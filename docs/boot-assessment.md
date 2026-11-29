@@ -56,7 +56,8 @@ The agent's `foil-boot-check.service` (`agent/systemd/`) decides "healthy":
 - Exit 0: all mandatory checks of the profile passed; `boot-complete.target` is reached and the entry is committed.
   After the last failed try the previous release boots.
 - `WantedBy=multi-user.target` as well, so the check also runs on a committed entry (no counter, no
-  `boot-complete.target`); there its result affects nothing in the boot chain, it is only reported.
+  `boot-complete.target`); there a failed check still reboots the node, so a mandatory check that cannot pass, such
+  as `var-mounted`, reboots it repeatedly (a known limitation, a fix is planned).
 - Result for the API: `/run/foilbird/boot-check.result` (`PASS`/`FAIL`).
 - Not covered by the check: a boot that never reaches it. Found on Debian 13: a slot that fails in the initrd (for
   example verity setup) stops in emergency mode and never reboots, so no try is spent. This needs reboot-on-failure in

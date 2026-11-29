@@ -124,6 +124,7 @@ pub fn stager_with(channel: PathBuf, staging: PathBuf, min: &str, mock: Arc<Mock
             foilbird_state: foilbird,
             keyring: Arc::new(std::fs::read(fixtures().join("release.pgp")).unwrap()),
             max_file: 1 << 20,
+            download_deadline: update::DOWNLOAD_DEADLINE,
             booted_epoch: Some(1),
             var_luks2: false,
         },

@@ -94,7 +94,9 @@ async fn api_over_mtls() {
     std::fs::write(tls.join("agent.tls-key"), skey).unwrap();
     std::fs::write(tls.join("agent.tls-ca"), &pki.ca_pem).unwrap();
 
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    // bound now and served as is: no window in which a parallel test could take the port
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
     let paths = Paths::with_root(root.clone());
     let state = State { generation: 0, config: None, source: pb::ConfigSource::None, booted_k8s: "none".into() };
     let mock = std::sync::Arc::new(common::Mock::default());
@@ -103,14 +105,13 @@ async fn api_over_mtls() {
     let srv = tokio::spawn({
         let tls = tls.clone();
         async move {
-            server::run(paths, state, stager, None, format!("127.0.0.1:{port}").parse().unwrap(), &tls, async {
+            server::run_incoming(paths, state, stager, None, l, &tls, async {
                 let _ = rx.await;
             })
             .await
             .unwrap()
         }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
     // read with the controller role
     let mut c = client(&pki, port, Some("controller")).await.unwrap();

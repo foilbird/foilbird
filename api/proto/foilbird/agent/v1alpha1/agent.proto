@@ -56,7 +56,9 @@ service NodeAgent {
     option (foilbird.agent.v1alpha1.roles) = ROLE_CONTROLLER;
     option (foilbird.agent.v1alpha1.roles) = ROLE_OPERATOR;
   }
-  // Validate and apply a configuration as a new generation.
+  // Validate and apply a configuration as a new generation. The first
+  // CONTROL_PLANE configuration of a node without a role needs ROLE_OPERATOR
+  // (PERMISSION_DENIED otherwise; api/README.md, "Rules").
   rpc ApplyConfig(ApplyConfigRequest) returns (ApplyConfigResponse) {
     option (foilbird.agent.v1alpha1.access) = ACCESS_LEVEL_DESTRUCTIVE;
     option (foilbird.agent.v1alpha1.roles) = ROLE_CONFIGURER;
@@ -65,7 +67,9 @@ service NodeAgent {
   }
   // Download a release from the signed channel into staging, verify it
   // (decision 0002) and install it into the inactive slot. Asynchronous:
-  // progress via GetUpdateStatus.
+  // progress via GetUpdateStatus. The download is bounded in time
+  // (STAGE_ERROR_DEADLINE); while it downloads or verifies, Reboot without
+  // expect_staged stays allowed and ends it.
   rpc StageUpdate(StageUpdateRequest) returns (StageUpdateResponse) {
     option (foilbird.agent.v1alpha1.access) = ACCESS_LEVEL_OPERATE;
     option (foilbird.agent.v1alpha1.roles) = ROLE_UPDATER;
@@ -123,7 +127,8 @@ service NodeAgent {
     option (foilbird.agent.v1alpha1.access) = ACCESS_LEVEL_DESTRUCTIVE;
     option (foilbird.agent.v1alpha1.roles) = ROLE_OPERATOR;
   }
-  // Reboot the node (into the staged slot if one is installed).
+  // Reboot the node (into the staged slot if one is installed). Refused while
+  // a stage enrolls or installs, and with expect_staged while it downloads.
   rpc Reboot(RebootRequest) returns (RebootResponse) {
     option (foilbird.agent.v1alpha1.access) = ACCESS_LEVEL_DESTRUCTIVE;
     option (foilbird.agent.v1alpha1.roles) = ROLE_UPDATER;
@@ -197,6 +202,9 @@ message GetInfoResponse {
   // so a client of another version can name both versions (an RPC path of
   // another package is Unimplemented here, not a missing node).
   string api = 15;
+  // sha256 (lower-case hex) of the agent's own binary (/proc/self/exe), read once when the agent starts; empty when it
+  // could not be read. Compare it with `sha256sum /usr/bin/foil-agent` of the image built.
+  string agent_sha256 = 16;
 }
 
 enum VarProtection {
@@ -420,7 +428,9 @@ message K8sConfig {
   repeated Taint node_taints = 5;
   // Control plane v0 (role CONTROL_PLANE; exclusive with 1-3):
   // kubeadm InitConfiguration + ClusterConfiguration (kubeadm.k8s.io/v1beta4)
-  // as given by the operator, and the cluster CA the operator generated
+  // + KubeletConfiguration of the operator, within the agent's allowlist
+  // (profiles/k8s-worker/README.md; kubeadm gets the agent's canonical copy),
+  // and the cluster CA the operator generated
   // (kubeadm uses an existing CA, so the operator issues admin kubeconfigs and
   // knows the CA hash and the bootstrap token in advance). Secrets are only
   // returned as SHA-256. The first boot runs kubeadm init once.
@@ -565,6 +575,9 @@ enum StageError {
   // the target is older than the booted release: systemd-boot would boot the
   // newer one anyway; going back is Rollback
   STAGE_ERROR_OLDER_THAN_BOOTED = 13;
+  // the download did not finish within the agent's download deadline, or
+  // stayed below its minimum rate after the retries (agent/README.md)
+  STAGE_ERROR_DEADLINE = 14;
 }
 
 message StageStatus {
@@ -709,6 +722,9 @@ message RollbackResponse {
 message ListUnitsRequest {
   // Only units in the failed state.
   bool failed_only = 1;
+  // Only the units of the node's profile (the agent's own list, in its order), each with state_change_unix and
+  // health_check; a unit of the list that systemd has not loaded is listed with load_state "not-found".
+  bool profile_only = 2;
 }
 
 message UnitStatus {
@@ -717,6 +733,15 @@ message UnitStatus {
   string load_state = 3;   // loaded, not-found, masked, ...
   string active_state = 4; // active, inactive, failed, activating, ...
   string sub_state = 5;    // running, exited, dead, ...
+  // With profile_only: when the unit last changed its state (systemd StateChangeTimestamp), Unix seconds; 0 = unknown
+  // (or not asked).
+  int64 state_change_unix = 6;
+  // With profile_only: the name of the GetHealth check that answers for this unit; empty = none of its own.
+  string health_check = 7;
+  // With profile_only: systemd skipped the unit because a Condition or Assert of it did not hold (ConditionResult or
+  // AssertResult "no" after a check; the rule of GetHealth), e.g. kubeadm-init on a worker. Without profile_only always
+  // false, not "unknown".
+  bool condition_skipped = 8;
 }
 
 message ListUnitsResponse {

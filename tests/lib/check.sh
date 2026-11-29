@@ -54,7 +54,7 @@ health_summary() {
 
 # Failed starts of the boot that ended are counted from the service manager's entries only, selected by fields journald
 # sets itself (a client cannot forge them), not by the text of a line: the agent's rollback record quotes the failed
-# starts of the broken release ("WARN rolled back from=3 to=\"1\" reason=3: ... Failed to start foil-config.service ..."),
+# starts of the broken release ("WARN rolled back from=\"3\" to=\"1\" reason=\"3: ... Failed to start foil-config.service ...\""),
 # and any unit may write "Failed to start ...".
 #   on the node: ReadJournal --unit init.scope (agent journal.rs: _SYSTEMD_UNIT=init.scope, or _PID=1 about the unit,
 #                or OBJECT_SYSTEMD_UNIT=init.scope) -> $o.prev1.txt; foilctl prints "<ts> <prio> <ident>[<_PID>]: <msg>"

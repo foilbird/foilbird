@@ -3,7 +3,7 @@
 //! health checks. No command execution; only /proc, /sys, /boot (read) and
 //! D-Bus property reads.
 
-use crate::pb::{BootConfirmation, BootState, CheckStatus, HealthCheck, Profile, VarProtection};
+use crate::pb::{BootConfirmation, BootState, CheckStatus, HealthCheck, Profile, UnitStatus, VarProtection};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -20,6 +20,18 @@ pub fn os_release() -> HashMap<String, String> {
         .filter_map(|l| l.split_once('='))
         .map(|(k, v)| (k.trim().to_string(), v.trim().trim_matches('"').to_string()))
         .collect()
+}
+
+/// sha256 (lower-case hex) of the file `p`; empty when it cannot be read.
+pub fn sha256_file(p: impl AsRef<Path>) -> String {
+    use sha2::Digest;
+    fs::read(p).map(|b| hex::encode(sha2::Sha256::digest(&b))).unwrap_or_default()
+}
+
+/// sha256 of this process's own binary (/proc/self/exe): the agent's in GetInfo, foilctl's in its `info`; empty when
+/// it cannot be read.
+pub fn self_sha256() -> String {
+    sha256_file("/proc/self/exe")
 }
 
 pub fn read_trim(p: impl AsRef<Path>) -> String {
@@ -217,7 +229,7 @@ pub async fn boot_state(run_dir: &Path) -> BootState {
 
 fn check(name: &str, status: CheckStatus, detail: impl Into<String>) -> HealthCheck {
     let mut d: String = detail.into();
-    d.truncate(256);
+    crate::text::clip_to(&mut d, 256);
     HealthCheck { name: name.into(), status: status as i32, detail: d }
 }
 
@@ -343,7 +355,7 @@ fn check_var_slots(path: &Path) -> HealthCheck {
     if st == CheckStatus::Fail {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         if *last != d {
-            tracing::warn!(target: "audit", detail = %d, "var-key-slots: unknown key material on /var");
+            tracing::warn!(target: "audit", detail = ?d, "var-key-slots: unknown key material on /var");
             *last = d.clone();
         }
     }
@@ -457,7 +469,8 @@ async fn check_var(mi: &[(String, String, String)]) -> HealthCheck {
             .ok()?;
         Some(
             rows.into_iter()
-                .filter(|r| r.0 == "var.mount" || (r.0.starts_with("systemd-cryptsetup@") && r.3 == "failed"))
+                // foil-var-plain-refused: a plain var partition refused by a product image (docs/disk-encryption.md)
+                .filter(|r| r.0 == "var.mount" || ((r.0.starts_with("systemd-cryptsetup@") || r.0 == "foil-var-plain-refused.service") && r.3 == "failed"))
                 .map(|r| format!("{}: {}/{}", r.0, r.3, r.4))
                 .collect(),
         )
@@ -941,12 +954,17 @@ async fn check_kubelet(profile: Profile) -> HealthCheck {
         s.take(4096).read_to_end(&mut buf).await.ok()?;
         Some(String::from_utf8_lossy(&buf).into_owned())
     };
-    match tokio::time::timeout(Duration::from_secs(3), probe).await {
-        Ok(Some(r)) if r.starts_with("HTTP/1.") && r.contains(" 200 ") && r.ends_with("ok") => {
+    kubelet_verdict(tokio::time::timeout(Duration::from_secs(3), probe).await.ok().flatten())
+}
+
+/// The check from the healthz answer (lossily decoded, <= 4096 bytes; None: not reachable). Pure, for tests.
+fn kubelet_verdict(answer: Option<String>) -> HealthCheck {
+    match answer {
+        Some(r) if r.starts_with("HTTP/1.") && r.contains(" 200 ") && r.ends_with("ok") => {
             check("kubelet-healthy", CheckStatus::Pass, "healthz ok")
         }
-        Ok(Some(r)) => check("kubelet-healthy", CheckStatus::Pending, r.lines().next().unwrap_or("").to_string()),
-        _ => check("kubelet-healthy", CheckStatus::Pending, "healthz not reachable"),
+        Some(r) => check("kubelet-healthy", CheckStatus::Pending, r.lines().next().unwrap_or("").to_string()),
+        None => check("kubelet-healthy", CheckStatus::Pending, "healthz not reachable"),
     }
 }
 
@@ -1185,6 +1203,87 @@ async fn check_apiserver(run_dir: &Path) -> HealthCheck {
     check(N, st, d)
 }
 
+/// The units of a profile (ListUnits profile_only, `foilctl services`), each with the GetHealth check that answers for
+/// it ("" = none of its own). The one list of them: health_in checks these units under these names, foilctl only
+/// prints what the agent sends.
+pub fn profile_units(profile: Profile) -> Vec<(&'static str, &'static str)> {
+    let mut u = vec![
+        ("foil-agent.service", "agent"),
+        ("foil-config.service", "foil-config"),
+        ("foil-boot-check.service", ""),
+        ("foil-boot-committed.service", ""),
+        ("foil-repart.service", "var-mounted"),
+        ("foil-var-unlock.service", "var-mounted"),
+        ("foil-var-epoch@sync-booted.service", "var-key-slots"),
+        ("systemd-networkd.service", "network-config"),
+        ("systemd-networkd-wait-online.service", "network-online"),
+        ("systemd-timesyncd.service", "time-synced"),
+    ];
+    if profile == Profile::K8s {
+        u.extend([
+            ("systemd-resolved.service", ""),
+            ("containerd.service", "containerd"),
+            ("foil-k8s-env.service", ""),
+            ("foil-kubeadm-init.service", ""),
+            ("foil-kubeadm-join.service", ""),
+            ("kubelet.service", "kubelet-healthy"),
+            ("foil-apiserver-proxy.service", "apiserver"),
+            (CDI_UNIT, "nvidia-cdi"),
+        ]);
+    }
+    u
+}
+
+/// The units ListUnits returns: with `profile_only` the profile's rows (`profile_rows`), else all of them sorted by name;
+/// then, with `failed_only`, only those in the failed state (a profile unit systemd has not loaded is never failed).
+pub fn select_units(mut all: Vec<UnitStatus>, profile: Profile, profile_only: bool, failed_only: bool) -> Vec<UnitStatus> {
+    if profile_only {
+        all = profile_rows(all, profile);
+    } else {
+        all.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+    all.retain(|u| !failed_only || u.active_state == "failed");
+    all
+}
+
+/// ListUnits profile_only: the profile's units in the order of `profile_units`, each with its health check; a unit not
+/// among `all` (not loaded by systemd) as load_state "not-found"; every other unit dropped.
+pub fn profile_rows(all: Vec<UnitStatus>, profile: Profile) -> Vec<UnitStatus> {
+    let mut by: HashMap<String, UnitStatus> = all.into_iter().map(|u| (u.name.clone(), u)).collect();
+    profile_units(profile)
+        .into_iter()
+        .map(|(unit, chk)| {
+            let mut u = by.remove(unit).unwrap_or_else(|| UnitStatus { name: unit.into(), load_state: "not-found".into(), ..Default::default() });
+            u.health_check = chk.into();
+            u
+        })
+        .collect()
+}
+
+/// A Condition or Assert of a unit did not hold: its result "no" with a nonzero timestamp (a result without a check is
+/// not one). The rule of `unit_state` (GetHealth) and of UnitStatus.condition_skipped.
+pub fn condition_failed(cond: Option<bool>, cond_at: u64, asr: Option<bool>, asr_at: u64) -> bool {
+    (cond == Some(false) && cond_at != 0) || (asr == Some(false) && asr_at != 0)
+}
+
+/// UnitStatus.condition_skipped of `unit` over D-Bus (`condition_failed`); false when the unit cannot be read.
+pub async fn unit_condition_skipped(conn: &zbus::Connection, unit: &str) -> bool {
+    const U: &str = "org.freedesktop.systemd1.Unit";
+    let b = |v: Option<zbus::OwnedVariant>| -> Option<bool> { v.and_then(|v| v.try_into().ok()) };
+    let t = |v: Option<zbus::OwnedVariant>| -> u64 { v.and_then(|v| v.try_into().ok()).unwrap_or(0) };
+    let cond = b(unit_prop(conn, unit, U, "ConditionResult").await);
+    let ct = t(unit_prop(conn, unit, U, "ConditionTimestamp").await);
+    let asr = b(unit_prop(conn, unit, U, "AssertResult").await);
+    let at = t(unit_prop(conn, unit, U, "AssertTimestamp").await);
+    condition_failed(cond, ct, asr, at)
+}
+
+/// When `unit` last changed its state (StateChangeTimestamp, microseconds), Unix seconds; 0 when unknown.
+pub async fn unit_state_change_unix(conn: &zbus::Connection, unit: &str) -> i64 {
+    let us: u64 = unit_prop(conn, unit, "org.freedesktop.systemd1.Unit", "StateChangeTimestamp").await.and_then(|v| v.try_into().ok()).unwrap_or(0);
+    (us / 1_000_000) as i64
+}
+
 pub async fn health_in(profile: Profile, run_dir: &Path) -> Vec<HealthCheck> {
     let mi = mountinfo();
     let conn = zbus::Connection::system().await.ok();
@@ -1237,6 +1336,102 @@ pub fn overall(checks: &[HealthCheck]) -> CheckStatus {
 
 #[cfg(test)]
 mod tests {
+    /// GetInfo.agent_sha256 and foilctl's client sha: the file's sha256; a file that cannot be read gives "", not a failure.
+    #[test]
+    fn sha256_of_a_file_or_empty() {
+        let d = std::env::temp_dir().join(format!("foil-sha-{}", std::process::id()));
+        std::fs::write(&d, b"abc").unwrap();
+        assert_eq!(super::sha256_file(&d), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        let _ = std::fs::remove_file(&d);
+        assert_eq!(super::sha256_file("/nonexistent-foil-sha"), "");
+        assert_eq!(super::self_sha256().len(), 64);
+    }
+
+    /// A healthz answer whose first line is over 256 bytes with a multi-byte character (or a byte the lossy
+    /// decoding turns into U+FFFD) across byte 256: PENDING with the line cut on a character boundary, no panic.
+    #[test]
+    fn kubelet_answer_cut_on_a_char_boundary() {
+        use super::{CheckStatus, kubelet_verdict};
+        let line = format!("HTTP/1.1 500 {}é{}", "a".repeat(255 - 13), "b".repeat(20));
+        assert!(!line.is_char_boundary(256));
+        let h = kubelet_verdict(Some(format!("{line}\r\n\r\nnot ok")));
+        assert_eq!(h.status, CheckStatus::Pending as i32);
+        assert_eq!(h.detail, line[..255]);
+        let mut raw = format!("HTTP/1.1 500 {}", "a".repeat(255 - 13)).into_bytes();
+        raw.extend_from_slice(&[0xff, b'z', b'\r', b'\n']);
+        let h = kubelet_verdict(Some(String::from_utf8_lossy(&raw).into_owned()));
+        assert_eq!(h.status, CheckStatus::Pending as i32);
+        assert_eq!(h.detail.len(), 255);
+        assert_eq!(kubelet_verdict(Some("HTTP/1.1 200 OK\r\n\r\nok".into())).status, CheckStatus::Pass as i32);
+        assert_eq!(kubelet_verdict(None).detail, "healthz not reachable");
+    }
+
+    /// The profile's units (ListUnits profile_only): no unit twice, k8s-worker 10-20 units with kubelet and containerd,
+    /// the container host without them; every named check is one health_in produces.
+    #[test]
+    fn profile_units_one_list() {
+        use crate::pb::Profile;
+        for p in [Profile::K8s, Profile::ContainerHost, Profile::Unspecified] {
+            let u = super::profile_units(p);
+            let mut names: Vec<&str> = u.iter().map(|x| x.0).collect();
+            names.sort();
+            names.dedup();
+            assert_eq!(names.len(), u.len(), "{p:?}: a unit twice");
+            let known = ["agent", "foil-config", "var-mounted", "var-key-slots", "network-config", "network-online", "time-synced", "containerd", "kubelet-healthy", "apiserver", "nvidia-cdi"];
+            assert!(u.iter().all(|x| x.1.is_empty() || known.contains(&x.1)), "{p:?}: {u:?}");
+        }
+        let k = super::profile_units(Profile::K8s);
+        assert!((10..=20).contains(&k.len()), "{}", k.len());
+        assert!(k.iter().any(|x| x.0 == "kubelet.service") && k.iter().any(|x| x.0 == "containerd.service"));
+        let c = super::profile_units(Profile::ContainerHost);
+        assert!(!c.iter().any(|x| x.0 == "kubelet.service" || x.0 == "containerd.service"), "{c:?}");
+        assert_eq!(k[0], ("foil-agent.service", "agent"));
+    }
+
+    /// profile_rows: the list's order, a unit systemd has not loaded as not-found, every other unit dropped, the check set.
+    #[test]
+    fn profile_rows_order_missing_and_dropped() {
+        use crate::pb::{Profile, UnitStatus};
+        let u = |n: &str| UnitStatus { name: n.into(), load_state: "loaded".into(), active_state: "active".into(), sub_state: "running".into(), ..Default::default() };
+        let all = vec![u("zzz-other.service"), u("systemd-timesyncd.service"), u("foil-agent.service")];
+        let r = super::profile_rows(all, Profile::ContainerHost);
+        let want: Vec<&str> = super::profile_units(Profile::ContainerHost).iter().map(|x| x.0).collect();
+        assert_eq!(r.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), want);
+        assert!(!r.iter().any(|x| x.name == "zzz-other.service"));
+        let a = r.iter().find(|x| x.name == "foil-agent.service").unwrap();
+        assert_eq!((a.active_state.as_str(), a.health_check.as_str()), ("active", "agent"));
+        let m = r.iter().find(|x| x.name == "foil-config.service").unwrap();
+        assert_eq!((m.load_state.as_str(), m.active_state.as_str(), m.health_check.as_str()), ("not-found", "", "foil-config"));
+        assert_eq!(r.iter().find(|x| x.name == "systemd-timesyncd.service").unwrap().health_check, "time-synced");
+    }
+
+    /// The rule of a skipped unit (GetHealth and UnitStatus.condition_skipped): a result "no" counts only with its check.
+    #[test]
+    fn condition_failed_needs_a_check() {
+        use super::condition_failed;
+        assert!(condition_failed(Some(false), 5, None, 0));
+        assert!(condition_failed(Some(true), 5, Some(false), 7));
+        assert!(!condition_failed(Some(false), 0, Some(false), 0)); // no check yet
+        assert!(!condition_failed(Some(true), 5, Some(true), 7));
+        assert!(!condition_failed(None, 0, None, 0));
+    }
+
+    /// --failed with --profile (services): only the failed units of the profile's list, in its order; a unit systemd has
+    /// not loaded is never failed. Without the profile: every failed unit, by name.
+    #[test]
+    fn select_units_failed_and_profile() {
+        use crate::pb::{Profile, UnitStatus};
+        let u = |n: &str, a: &str| UnitStatus { name: n.into(), load_state: "loaded".into(), active_state: a.into(), ..Default::default() };
+        let all = || vec![u("zzz-other.service", "failed"), u("systemd-timesyncd.service", "failed"), u("foil-agent.service", "failed"), u("foil-config.service", "active")];
+        let r = super::select_units(all(), Profile::ContainerHost, true, true);
+        assert_eq!(r.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["foil-agent.service", "systemd-timesyncd.service"]);
+        assert!(r.iter().all(|x| !x.health_check.is_empty()));
+        let r = super::select_units(all(), Profile::ContainerHost, false, true);
+        assert_eq!(r.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["foil-agent.service", "systemd-timesyncd.service", "zzz-other.service"]);
+        let r = super::select_units(all(), Profile::ContainerHost, true, false);
+        assert_eq!(r.len(), super::profile_units(Profile::ContainerHost).len());
+    }
+
     #[test]
     fn a4_network_config() {
         use std::net::IpAddr;
