@@ -535,9 +535,10 @@ pub trait Platform: Send + Sync {
     async fn install(&self, staging: &Path, version: &str) -> Result<(), String>;
     async fn slots(&self) -> Vec<Slot>;
     async fn reboot(&self) -> Result<(), String>;
-    /// Image unit `foil-var-epoch@<op>-<version>` (op: enroll | raise): the
-    /// unit does all key work and checks the release itself; the agent passes
-    /// only the version. Never Running.
+    /// Image unit `foil-var-epoch@<op>-<version>` (op: enroll | raise |
+    /// dbxgate with "booted"; dbx | db with a payload's sha256 in place of the
+    /// version): the unit does all key work and checks the release itself; the
+    /// agent passes only the version or the sha256. Never Running.
     async fn var_epoch(&self, op: &str, version: &str) -> KeyOutcome;
     /// Image unit `foil-rollback@<version>`: takes the booted, committed
     /// release out of systemd-boot's choice (Rollback RPC). Ok = job "done".
@@ -604,6 +605,200 @@ pub struct Policy {
     /// /var is a LUKS2 device (GetInfo.var_protection). With no `var-epochs`
     /// this tells "not encrypted" from "encrypted before var-epoch".
     pub var_luks2: bool,
+    /// The image's report of the /var LUKS2 header (`HEADER_REPORT` on the node); None = none (unit tests).
+    pub header_report: Option<PathBuf>,
+    /// This boot's id (/proc/sys/kernel/random/boot_id): a header report of another boot is not used.
+    pub boot_id: String,
+}
+
+/// The image's report of the /var LUKS2 header (foil-var-epoch rewrites it from the header at the end of every run and
+/// removes it when a run starts): `boot_id=`, and `our_token_keys=` = `<token>:<base64 DER SPKI>` of each systemd-tpm2
+/// token with one live key slot and our policy, ascending by token.
+pub const HEADER_REPORT: &str = "/run/foilbird/var-epoch/slots";
+
+/// StageUpdate's check of the staged UKI against the /var LUKS2 header (no TPM, nothing enrolled).
+#[derive(Debug, PartialEq)]
+pub enum HeaderGuard {
+    /// One of our tokens opens with a key that signs every PCR 11 policy of the release (or /var is not LUKS2).
+    Pass(String),
+    Refuse(StageError, String),
+}
+
+/// Standard base64, padding only at the end; None for anything else.
+fn b64(s: &str) -> Option<Vec<u8>> {
+    let v = |c: u8| -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as u32)
+    };
+    let t = s.as_bytes();
+    if t.is_empty() || t.len() % 4 != 0 {
+        return None;
+    }
+    let pad = t.iter().rev().take_while(|&&c| c == b'=').count();
+    if pad > 2 {
+        return None;
+    }
+    let body = &t[..t.len() - pad];
+    if body.contains(&b'=') {
+        return None;
+    }
+    let (mut acc, mut bits, mut out) = (0u32, 0, Vec::with_capacity(t.len() / 4 * 3));
+    for &c in body {
+        acc = acc << 6 | v(c)?;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+/// One DER element at the start of `d`: (tag, contents, its whole length); definite, shortest-form lengths only.
+fn der(d: &[u8]) -> Option<(u8, &[u8], usize)> {
+    let (&tag, rest) = d.split_first()?;
+    let (&l0, rest) = rest.split_first()?;
+    let (len, hl) = if l0 < 0x80 {
+        (l0 as usize, 2)
+    } else {
+        let n = (l0 & 0x7f) as usize;
+        if n == 0 || n > 2 || rest.len() < n || rest[0] == 0 {
+            return None;
+        }
+        let l = rest[..n].iter().fold(0usize, |a, &b| a << 8 | b as usize);
+        if l < 0x80 || (n == 2 && l < 0x100) {
+            return None;
+        }
+        (l, 2 + n)
+    };
+    let body = d.get(hl..hl + len)?;
+    Some((tag, body, hl + len))
+}
+
+/// systemd's fingerprint of a PCR key (the `pkfp` of a `.pcrsig` signature): hex SHA-256 of the key bits of a DER
+/// SubjectPublicKeyInfo (what i2d_PublicKey writes), as foil-var-bind computes it.
+pub fn spki_pkfp(spki: &[u8]) -> Result<String, String> {
+    let (t, body, n) = der(spki).ok_or("not DER")?;
+    if t != 0x30 || n != spki.len() {
+        return Err("not one DER SEQUENCE".into());
+    }
+    let (t1, _, n1) = der(body).ok_or("no AlgorithmIdentifier")?;
+    let (t2, bits, n2) = der(&body[n1..]).ok_or("no key bits")?;
+    if t1 != 0x30 || t2 != 0x03 || n1 + n2 != body.len() || bits.first() != Some(&0) || bits.len() < 2 {
+        return Err("not a SubjectPublicKeyInfo".into());
+    }
+    Ok(hex::encode(Sha256::digest(&bits[1..])))
+}
+
+/// Our tokens on /var by the header report of this boot: (token, pkfp of its key). Err = why the report is not used,
+/// its class first: `missing`, `other-boot`, `bad`.
+pub fn header_tokens(report: Option<&str>, boot_id: &str) -> Result<Vec<(u32, String)>, String> {
+    let Some(text) = report else { return Err("missing: no report of the /var LUKS2 header (foil-var-epoch did not finish a run in this boot)".into()) };
+    let mut kv: std::collections::HashMap<&str, &str> = Default::default();
+    for l in text.lines().filter(|l| !l.is_empty()) {
+        let (k, v) = l.split_once('=').ok_or("bad: a line without '='")?;
+        if kv.insert(k, v).is_some() && matches!(k, "schema" | "boot_id" | "our_token_keys") {
+            return Err(format!("bad: {k}= twice"));
+        }
+    }
+    if kv.get("schema") != Some(&"1") {
+        return Err("bad: schema not 1".into());
+    }
+    let bid = boot_id.trim();
+    if bid.is_empty() || kv.get("boot_id").map(|b| b.trim()) != Some(bid) {
+        return Err("other-boot: the report of the /var LUKS2 header is not of this boot".into());
+    }
+    let keys = kv.get("our_token_keys").ok_or("bad: no our_token_keys= (written by an older image)")?;
+    let mut out: Vec<(u32, String)> = vec![];
+    for pair in keys.split(',').filter(|_| !keys.is_empty()) {
+        let (id, k) = pair.split_once(':').ok_or("bad: a token without ':'")?;
+        let id: u32 = id.parse().map_err(|_| "bad: a token id not a number".to_string())?;
+        if out.last().is_some_and(|(p, _)| *p >= id) {
+            return Err("bad: tokens not ascending".into());
+        }
+        let der = b64(k).ok_or_else(|| format!("bad: token {id}: key not base64"))?;
+        out.push((id, spki_pkfp(&der).map_err(|e| format!("bad: token {id}: {e}"))?));
+    }
+    Ok(out)
+}
+
+/// Largest `.pcrsig` read (systemd-measure writes some 8 KiB per key for four banks and four boot phases).
+pub const PCRSIG_MAX: usize = 64 * 1024;
+
+/// A `.pcrsig` (systemd-measure): the signatures per bank. Banks other than sha256 and unknown fields are skipped;
+/// a field given twice is an error.
+#[derive(serde::Deserialize)]
+struct PcrSigBanks {
+    #[serde(default)]
+    sha256: Vec<PcrSig>,
+}
+
+/// One signature: every field is required, of its type.
+#[derive(serde::Deserialize)]
+struct PcrSig {
+    pcrs: Vec<u32>,
+    pkfp: String,
+    pol: String,
+}
+
+/// The PCR 11 signatures of a `.pcrsig` in the sha256 bank (pcrs exactly [11]): pkfp -> the policies it signs.
+pub fn pcrsig_keys(json: &str) -> Result<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>, String> {
+    let json = json.trim_end_matches('\0');
+    if json.len() > PCRSIG_MAX {
+        return Err(format!(".pcrsig is {} bytes, more than {PCRSIG_MAX}", json.len()));
+    }
+    // serde also reads a struct from a JSON list of its fields: only an object is a .pcrsig
+    if !json.trim_start_matches([' ', '\t', '\n', '\r']).starts_with('{') {
+        return Err(".pcrsig not understood: not a JSON object".into());
+    }
+    let v: PcrSigBanks = serde_json::from_str(json).map_err(|e| format!(".pcrsig not understood: {e}"))?;
+    let mut m: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> = Default::default();
+    for s in v.sha256 {
+        if s.pcrs == [11] {
+            m.entry(s.pkfp.to_ascii_lowercase()).or_default().insert(s.pol.to_ascii_lowercase());
+        }
+    }
+    Ok(m)
+}
+
+/// StageUpdate (pure, for tests): will `what` open /var? On a LUKS2 /var one of our tokens (header report of this boot)
+/// must be of a key that signs, in the sha256 bank for PCR 11, every policy the release signs at all (each of its
+/// boot phases). A report missing, of another boot or not understood -> HeaderReport; no such token -> EpochNotEnrolled.
+/// `pcrsig` is read only when the check applies.
+pub fn header_guard(what: &str, luks: bool, report: Option<&str>, boot_id: &str, pcrsig: impl FnOnce() -> Result<String, String>) -> HeaderGuard {
+    if !luks {
+        return HeaderGuard::Pass(String::new());
+    }
+    let toks = match header_tokens(report, boot_id) {
+        Ok(t) => t,
+        Err(e) => return HeaderGuard::Refuse(StageError::HeaderReport, format!("HEADER_REPORT: {e}")),
+    };
+    let sigs = match pcrsig().and_then(|j| pcrsig_keys(&j)) {
+        Ok(s) => s,
+        Err(e) => return HeaderGuard::Refuse(StageError::EpochNotEnrolled, format!("EPOCH_NOT_ENROLLED: {what}: {e}")),
+    };
+    let all: std::collections::BTreeSet<&String> = sigs.values().flatten().collect();
+    if all.is_empty() {
+        return HeaderGuard::Refuse(StageError::EpochNotEnrolled, format!("EPOCH_NOT_ENROLLED: {what} has no PCR 11 signature in the sha256 bank"));
+    }
+    for (id, fp) in &toks {
+        if sigs.get(fp).is_some_and(|p| all.iter().all(|x| p.contains(*x))) {
+            return HeaderGuard::Pass(format!("{what}: token {id} on /var is of a key that signs every PCR 11 policy of it"));
+        }
+    }
+    let have = toks.iter().map(|(i, f)| format!("{i}:{}", &f[..12.min(f.len())])).collect::<Vec<_>>().join(" ");
+    let keys = sigs.keys().map(|k| k[..12.min(k.len())].to_string()).collect::<Vec<_>>().join(" ");
+    HeaderGuard::Refuse(
+        StageError::EpochNotEnrolled,
+        format!("EPOCH_NOT_ENROLLED: {what} is signed for every boot phase by none of the keys of our tokens on /var (tokens {have}; release keys {keys}): it would not open /var"),
+    )
 }
 
 /// /var epoch guard of Rollback and StageUpdate.
@@ -618,6 +813,18 @@ pub enum EpochGuard {
 }
 
 impl Policy {
+    /// Will the release whose UKI is `uki` open /var (`header_guard` over this boot's header report)? Blocking.
+    pub fn header_check(&self, what: &str, uki: &Path) -> HeaderGuard {
+        use std::io::Read;
+        let report = self.header_report.as_ref().and_then(|p| std::fs::File::open(p).ok()).and_then(|f| {
+            let mut b = String::new();
+            f.take(256 * 1024).read_to_string(&mut b).ok().map(|_| b)
+        });
+        header_guard(what, self.var_luks2, report.as_deref(), &self.boot_id, || {
+            std::fs::read(uki).map_err(|e| e.to_string()).and_then(|d| crate::rollback::uki_pcrsig(&d))
+        })
+    }
+
     /// Anti-rollback floor: max(/var/lib/foilbird/min_version, image floor).
     /// Read on every use: the raise unit changes it while the agent runs.
     pub fn floor(&self) -> String {
@@ -755,6 +962,52 @@ pub enum RaiseRefusal {
     NotBooted(String),
     NotCommitted(String),
     Busy(String),
+}
+
+/// PostSecureBootUpdate: refusals before the unit (nothing started) and the unit's answer.
+#[derive(Debug, PartialEq)]
+pub enum PostRefusal {
+    /// INVALID_ARGUMENT: the request's shape (sha256, variable, reason).
+    Invalid(String),
+    /// FAILED_PRECONDITION: booted, committed, busy, or the unit refused (its literal first).
+    Precondition(String),
+    /// INTERNAL: the unit failed (an error, not a refusal of its checks).
+    Failed(String),
+}
+
+/// The variable of a post: the op of the image unit, or None for UNSPECIFIED / unknown.
+pub fn post_op(variable: i32) -> Option<&'static str> {
+    match crate::pb::SecureBootVariable::try_from(variable) {
+        Ok(crate::pb::SecureBootVariable::Dbx) => Some("dbx"),
+        Ok(crate::pb::SecureBootVariable::Db) => Some("db"),
+        _ => None,
+    }
+}
+
+/// The request's shape, before anything else: 64 lowercase hex digits; a reason of at most 256 bytes without control
+/// characters (it goes to the audit log only).
+pub fn post_args(variable: i32, sha: &str, reason: &str) -> Result<&'static str, String> {
+    let op = post_op(variable).ok_or_else(|| "variable: DB or DBX".to_string())?;
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return Err("payload_sha256: 64 lowercase hex digits".into());
+    }
+    if reason.len() > 256 || reason.chars().any(char::is_control) {
+        return Err("reason: at most 256 bytes, no control characters".into());
+    }
+    Ok(op)
+}
+
+/// The answer of the image unit to a post or a gate: done = ok; a refusal of its checks = Precondition with its literal;
+/// noop (/var not TPM-bound) = Precondition too; anything else = Failed.
+pub fn post_outcome(o: &KeyOutcome) -> Result<(), PostRefusal> {
+    match o.phase {
+        KeyOpPhase::Done => Ok(()),
+        KeyOpPhase::Skipped => Err(PostRefusal::Precondition(format!("noop: {}", o.detail))),
+        _ => match o.detail.strip_prefix("refused: ") {
+            Some(lit) => Err(PostRefusal::Precondition(lit.to_string())),
+            None => Err(PostRefusal::Failed(o.detail.clone())),
+        },
+    }
 }
 
 /// Synchronous refusals (the RPC fails, the status records why).
@@ -929,23 +1182,21 @@ impl Stager {
             }
         }
 
-        // 3. the target's epoch must open /var (a slot, or a newer epoch enroll adds), before anything is changed
+        // 3. the target must open /var: a token of ours on the LUKS2 header (the image's report of this boot) of a key
+        // that signs the release for every boot phase; before anything is changed. Nothing is enrolled: only a
+        // transition release (prev) of a new epoch passes, signed by the previous epoch's key too; it enrolls its own early
         let uki = dir.join(format!("{}_{target}.efi", self.policy.image_id));
         let policy = self.policy.clone();
         let what = format!("release {target}");
-        let g = tokio::task::spawn_blocking(move || {
-            policy.epoch_guard(&what, true, || std::fs::read(&uki).map_err(|e| e.to_string()).and_then(|d| crate::rollback::uki_epoch(&d)))
-        })
+        let g = tokio::task::spawn_blocking(move || policy.header_check(&what, &uki))
         .await
         .map_err(|e| (StageError::Install, e.to_string()))?;
-        let warn = match g {
-            EpochGuard::Pass => String::new(),
-            EpochGuard::Refuse(d) => return Err((StageError::EpochNotEnrolled, d)),
-            EpochGuard::Unchecked(d) => {
-                tracing::warn!(target: "audit", op, version = target, detail = ?d, "var-epoch guard");
-                d
-            }
-        };
+        let warn = String::new();
+        match g {
+            HeaderGuard::Pass(d) if !d.is_empty() => tracing::info!(op, version = target, detail = %d, "var header guard"),
+            HeaderGuard::Pass(_) => {}
+            HeaderGuard::Refuse(e, d) => return Err((e, d)),
+        }
 
         // 4. only now the inactive slot is touched
         let ready = self.staging_root.join(target);
@@ -955,18 +1206,7 @@ impl Stager {
         let cur = self.staging_root.join("current");
         let _ = tokio::fs::remove_file(&cur).await;
         tokio::fs::symlink(target, &cur).await.map_err(|e| (StageError::Install, e.to_string()))?;
-        // 5. /var key slot for the target's PCR epoch, before the slot is written: a failure leaves no new UKI on the ESP.
-        // The unit re-checks the release itself (copy, signature, hash); it decides whether a new slot is needed.
-        self.set(op, target, StagePhase::Enrolling, StageError::None, "").await;
-        self.state.lock().await.enroll = Some(key_op(target, KeyOpPhase::Running, ""));
-        let o = self.platform.var_epoch("enroll", target).await;
-        tracing::warn!(target: "audit", op, version = target, phase = o.phase.as_str_name(), detail = ?o.detail, "var-epoch enroll");
-        self.state.lock().await.enroll = Some(key_op(target, o.phase, &o.detail));
-        if o.phase == KeyOpPhase::Failed {
-            let _ = tokio::fs::remove_file(&cur).await;
-            let _ = tokio::fs::remove_dir_all(&ready).await;
-            return Err((StageError::Enroll, o.detail));
-        }
+        // 5. install (no /var key slot is enrolled here: step 3)
         self.set(op, target, StagePhase::Installing, StageError::None, "").await;
         self.platform.install(&ready, target).await.map_err(|e| (StageError::Install, e))?;
         Ok(warn)
@@ -1004,6 +1244,41 @@ impl Stager {
         let r = key_op(&booted, o.phase, &o.detail);
         self.state.lock().await.raise = Some(r.clone());
         Ok(r)
+    }
+
+    /// PostSecureBootUpdate: the request's shape, then only facts of the node (booted = expected, commit marker, no
+    /// update or raise in progress); the image unit foil-var-epoch@<dbx|db>-<sha256> does every check of the update
+    /// and writes the intent. The agent writes nothing and never touches efivarfs.
+    pub async fn post_secure_boot(&self, expect_booted: &str, variable: i32, sha: &str, reason: &str) -> Result<KeyOperation, PostRefusal> {
+        let op = post_args(variable, sha, reason).map_err(PostRefusal::Invalid)?;
+        let booted = self.policy.booted.clone();
+        if expect_booted != booted {
+            return Err(PostRefusal::Precondition(format!("booted version is {booted}, expected {expect_booted}")));
+        }
+        if self.policy.committed_at(&booted).is_none() {
+            return Err(PostRefusal::Precondition(format!("release {booted} is not committed (no commit marker)")));
+        }
+        {
+            let st = self.state.lock().await;
+            if st.busy() {
+                return Err(PostRefusal::Precondition("an update is being staged".into()));
+            }
+            if st.raise.as_ref().is_some_and(|r| r.phase == KeyOpPhase::Running as i32) {
+                return Err(PostRefusal::Precondition("a raise is running".into()));
+            }
+        }
+        let o = self.platform.var_epoch(op, sha).await;
+        tracing::warn!(target: "audit", variable = op, payload_sha256 = sha, reason = ?reason, phase = o.phase.as_str_name(), detail = ?o.detail, "var-epoch post");
+        post_outcome(&o)?;
+        Ok(key_op(&booted, o.phase, &o.detail))
+    }
+
+    /// Before StageUpdate: the image unit foil-var-epoch@dbxgate-booted refuses while a dbx update is open (a release
+    /// staged and booted then would run it against another A/B slot pair). Read-only; the journal is read only by the
+    /// image.
+    pub async fn dbx_gate(&self) -> Result<(), PostRefusal> {
+        let o = self.platform.var_epoch("dbxgate", "booted").await;
+        post_outcome(&o).inspect_err(|_| tracing::warn!(target: "audit", detail = ?o.detail, "stage-update refused: dbx gate"))
     }
 }
 
@@ -1140,7 +1415,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!("foil-floor-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("committed")).unwrap();
-        let mut p = Policy { image_id: "x".into(), booted: "2".into(), min_version: "1".into(), foilbird_state: Some(d.clone()), keyring: Arc::new(vec![]), max_file: 1, download_deadline: DOWNLOAD_DEADLINE, booted_epoch: Some(5), var_luks2: false };
+        let mut p = Policy { image_id: "x".into(), booted: "2".into(), min_version: "1".into(), foilbird_state: Some(d.clone()), keyring: Arc::new(vec![]), max_file: 1, download_deadline: DOWNLOAD_DEADLINE, booted_epoch: Some(5), var_luks2: false, header_report: None, boot_id: String::new() };
         assert_eq!(p.floor(), "1");
         std::fs::write(d.join("min_version"), "2\n").unwrap();
         assert_eq!(p.floor(), "2");
@@ -1158,13 +1433,198 @@ mod tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
+    /// PCR keys of foil-var-bind-esystest.c (KEY_S6: a real UKI's key, systemd's pkfp 8465c283... from its .pcrsig).
+    const SPKI_A: &str = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvbCBYw6xmuE6T5BZxL2W2LInYoZkRImug279aElE+e9VhOkOv82Oi+Pn16l6h5CnUi47DvgY+hFB932e5DsyuAHRwfT+QGFc4HsuWEsfK6Bkeic1gPuLHRichoJft/CvbDQ9uL28Fe9rI/WOgjgyRrCypR31T0+1NvgQ82PwuihOFH8egVNO1IJ6ymMzJk1Iy9ovz7nY5VU6wwAMRCr1d6t/K1FUUIBmcGG0FiIWG2luGUdxrg75alun22ELHVgXtfa5E2wB/yzJwNDPWa7XDB5+IfKwNcx5DPbtNZLR5BRnU5Ofzyy6Nb5Kd4VRvF4lWDrpidTXPlc78oEoHP3s4wIDAQAB";
+    const SPKI_B: &str = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsUVLfJWuoWMeQcsrPDFoouSs89ngTdj0zTlUXen+0lKTmVIYgvELc82hlEFZbYOYAn8EX+Cz7zrQbs309NhXteyLW/P5BQyTk/Po5zQYXSvlsb0b2nRECHT6vi7E0BNF+CagGD5VZAWVm3p8cvqO3r0ePJsCh+BGxW2CPYL0pXb2TnYKYd4nzlQKt/AYlVjvDbhxkYP6SvBHsWOhAiZ174f+EIiZOqZFZ9THw+iI7UTJ1lLiPJph34PjzYg2DvucrUdqQ+hKBv2xs3KYbfi4Le2vvAqsmB9E0ekmwNcVzZ0yr48Ts1V0iyr3wSOITtZIOAMKE5W+Ls+k0pCXMcu+EwIDAQAB";
+    const SPKI_EC: &str = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEAAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+Pw==";
+    const FP_A: &str = "8465c283955d691a26254bbad95578fb7dded53045872496429f826940f4617f";
+    const FP_B: &str = "7872579870bc22132dea9dc310bad8b28e8d6307f7e6899daf11664dc99bee29";
+
+    #[test]
+    fn pkfp_of_a_key() {
+        assert_eq!(spki_pkfp(&b64(SPKI_A).unwrap()).unwrap(), FP_A, "systemd's pkfp of the s6 key");
+        assert_eq!(spki_pkfp(&b64(SPKI_B).unwrap()).unwrap(), FP_B);
+        assert_eq!(spki_pkfp(&b64(SPKI_EC).unwrap()).unwrap(), "6bcda99d58e5962b91d70f9c5d248e078f77df6a8b3d8c84f81f393911215828", "EC: the point");
+        let a = b64(SPKI_A).unwrap();
+        assert!(spki_pkfp(&a[..a.len() - 1]).is_err(), "cut");
+        assert!(spki_pkfp(&[a.clone(), vec![0]].concat()).is_err(), "bytes after");
+        assert!(b64("QUJD=").is_none() && b64("QU=D").is_none() && b64("Q!==").is_none() && b64("").is_none());
+        assert_eq!(b64("QUJD").unwrap(), b"ABC");
+        assert_eq!(b64("QUI=").unwrap(), b"AB");
+        assert_eq!(b64("QQ==").unwrap(), b"A");
+    }
+
+    /// The header report of this boot: our tokens; or the class why it is not used.
+    #[test]
+    fn header_report_parsing() {
+        let rep = |keys: &str| format!("schema=1\nop=sync-booted\ntime_unix=1\nboot_id=b1\nunknown_tpm2_slots=\nour_token_keys={keys}\n");
+        let class = |r: Result<Vec<(u32, String)>, String>| r.unwrap_err().split(':').next().unwrap().to_string();
+        assert_eq!(header_tokens(Some(&*rep(&format!("0:{SPKI_A},3:{SPKI_B}"))), "b1\n").unwrap(), vec![(0, FP_A.to_string()), (3, FP_B.to_string())]);
+        assert_eq!(header_tokens(Some(&*rep("")), "b1").unwrap(), vec![], "no token of ours");
+        assert_eq!(class(header_tokens(None, "b1")), "missing");
+        assert_eq!(class(header_tokens(Some(&*rep("")), "b2")), "other-boot");
+        assert_eq!(class(header_tokens(Some(&*rep("")), "")), "other-boot", "this boot unknown");
+        for bad in [
+            rep(&format!("3:{SPKI_B},0:{SPKI_A}")),
+            rep(&format!("0:{SPKI_A},0:{SPKI_A}")),
+            rep(&format!("0:{SPKI_A},x:{SPKI_B}")),
+            rep(&format!("0:{SPKI_A},1{SPKI_B}")),
+            rep("0:QUJD"),
+            rep("0:not*base64"),
+            rep("").replace("schema=1", "schema=2"),
+            rep("").replace("our_token_keys=\n", ""),
+            format!("{}our_token_keys=\n", rep("")),
+            format!("{}garbage\n", rep("")),
+        ] {
+            assert_eq!(class(header_tokens(Some(bad.as_str()), "b1")), "bad", "{bad}");
+        }
+    }
+
+    /// StageUpdate against the header: the keys of our tokens and the release's PCR 11 signatures (sha256 bank).
+    #[test]
+    fn header_guard_cases() {
+        use HeaderGuard::*;
+        let rep = |keys: &str| format!("schema=1\nboot_id=b1\nour_token_keys={keys}\n");
+        let sig = |bank: &str, pcrs: &str, fp: &str, pol: &str| format!("{{\"{bank}\":[{{\"pcrs\":{pcrs},\"pkfp\":\"{fp}\",\"pol\":\"{pol}\",\"sig\":\"AA==\"}}]}}");
+        // the transitional release: both keys sign both early phases (p1, p2)
+        let both = format!(
+            "{{\"sha256\":[{}]}}",
+            [(FP_A, "p1"), (FP_A, "p2"), (FP_B, "p1"), (FP_B, "p2")]
+                .iter()
+                .map(|(f, p)| format!("{{\"pcrs\":[11],\"pkfp\":\"{f}\",\"pol\":\"{p}\",\"sig\":\"AA==\"}}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let g = |report: Option<&str>, pcrsig: &str| header_guard("release 5", true, report, "b1", || Ok(pcrsig.to_string()));
+        let refused = |x: HeaderGuard, want: StageError, pre: &str| matches!(x, Refuse(e, ref d) if e == want && d.starts_with(pre));
+        // node of epoch E (key A): the transitional release passes; a release of epoch E+1 only (key B) is refused
+        assert!(matches!(g(Some(&*rep(&format!("0:{SPKI_A}"))), &both), Pass(ref d) if d.contains("token 0")));
+        let only_b = both.replace(FP_A, &"f".repeat(64));
+        assert!(refused(g(Some(&*rep(&format!("0:{SPKI_A}"))), &only_b), StageError::EpochNotEnrolled, "EPOCH_NOT_ENROLLED"), "epoch skipped");
+        // after a raise the report no longer lists the old epoch's token: a release of the old epoch only is refused
+        let old_only = sig("sha256", "[11]", FP_A, "p1");
+        assert!(matches!(g(Some(&*rep(&format!("0:{SPKI_A}"))), &old_only), Pass(_)), "before the raise");
+        assert!(refused(g(Some(&*rep(&format!("1:{SPKI_B}"))), &old_only), StageError::EpochNotEnrolled, "EPOCH_NOT_ENROLLED"), "after the raise");
+        // our key only in the sha1 bank, or not for PCR 11 alone -> refused
+        assert!(refused(g(Some(&*rep(&format!("0:{SPKI_A}"))), &sig("sha1", "[11]", FP_A, "p1")), StageError::EpochNotEnrolled, "EPOCH_NOT_ENROLLED"));
+        assert!(refused(g(Some(&*rep(&format!("0:{SPKI_A}"))), &sig("sha256", "[7,11]", FP_A, "p1")), StageError::EpochNotEnrolled, "EPOCH_NOT_ENROLLED"));
+        // our key signs only a part of the release's phases -> refused
+        let part = format!("{{\"sha256\":[{{\"pcrs\":[11],\"pkfp\":\"{FP_A}\",\"pol\":\"p1\",\"sig\":\"AA==\"}},{{\"pcrs\":[11],\"pkfp\":\"{FP_B}\",\"pol\":\"p2\",\"sig\":\"AA==\"}}]}}");
+        assert!(refused(g(Some(&*rep(&format!("0:{SPKI_A}"))), &part), StageError::EpochNotEnrolled, "EPOCH_NOT_ENROLLED"));
+        // no token of ours (a token of our key with another policy is not in the report: foil-var-epoch) -> refused
+        assert!(refused(g(Some(&*rep("")), &both), StageError::EpochNotEnrolled, "EPOCH_NOT_ENROLLED"));
+        // the report: missing, another boot, bad -> its own class
+        assert!(refused(g(None, &both), StageError::HeaderReport, "HEADER_REPORT: missing"));
+        assert!(refused(header_guard("release 5", true, Some(&*rep("")), "b2", || Ok(both.clone())), StageError::HeaderReport, "HEADER_REPORT: other-boot"));
+        assert!(refused(g(Some(&*rep("0:QUJD")), &both), StageError::HeaderReport, "HEADER_REPORT: bad"));
+        // the UKI: no .pcrsig, not JSON
+        assert!(refused(header_guard("release 5", true, Some(&*rep(&format!("0:{SPKI_A}"))), "b1", || Err("no .pcrsig section".into())), StageError::EpochNotEnrolled, "EPOCH_NOT_ENROLLED"));
+        assert!(refused(g(Some(&*rep(&format!("0:{SPKI_A}"))), "{"), StageError::EpochNotEnrolled, "EPOCH_NOT_ENROLLED"));
+        // /var not LUKS2: nothing to check, the UKI is not read
+        assert_eq!(header_guard("release 5", false, None, "b1", || panic!("read")), Pass(String::new()));
+    }
+
+    /// `.pcrsig` parsing: a real one, the transitional release; broken, cut and doubled input is refused.
+    #[test]
+    fn pcrsig_parsing() {
+        fn set(v: &[&str]) -> std::collections::BTreeSet<String> {
+            v.iter().map(|s| s.to_string()).collect()
+        }
+        // the .pcrsig of a real UKI (key A, four boot phases)
+        let s6 = include_str!("../tests/fixtures/s6_control.pcrsig");
+        assert_eq!(hex::encode(Sha256::digest(s6.as_bytes())), "dcde0c8b3cc392244d35d75bd0c791af9e1f7585c82e22c8cee5cc2a1cb76d20");
+        let k = pcrsig_keys(s6).unwrap();
+        assert_eq!(k.len(), 1);
+        assert_eq!(
+            k[FP_A],
+            set(&[
+                "1ea08f0c40154b8169a8e7c07ff049f3f1390d6d0cd8385bcd704f3f2fd3488e",
+                "5d552c219fa77cb13c1a381035737c412f69f73812f367c6d32c62b414c508e2",
+                "6d24b51de022247647a0f7dab773bf736eaca12bdc13e1ecbee18ed5b6c908f5",
+                "ef7d2f5d10daa8aed4e1c20161aaf1877269cb78b53851ce0ce2994abe4f9e7b",
+            ])
+        );
+        assert_eq!(pcrsig_keys(&format!("{s6}\0\0")).unwrap(), k, "the section padded with NUL");
+        // the transitional release: two keys
+        let e = |f: &str, p: &str| format!("{{\"pcrs\":[11],\"pkfp\":\"{f}\",\"pol\":\"{p}\",\"sig\":\"AA==\"}}");
+        let t = format!("{{\"sha256\":[{},{},{},{}]}}", e(FP_A, "p1"), e(FP_B, "p1"), e(FP_A, "p2"), e(FP_B, "p2"));
+        let k = pcrsig_keys(&t).unwrap();
+        assert_eq!((k.len(), &k[FP_A], &k[FP_B]), (2, &set(&["p1", "p2"]), &set(&["p1", "p2"])));
+        // whitespace, unknown fields and banks, upper case
+        let ws = format!(
+            " {{ \"sha1\" : [ ] ,\n\t\"sha256\" : [ {{ \"sig\" : \"AA==\" , \"pcrs\" : [ 11 ] ,\r\n \"pkfp\" : \"{}\" , \"pol\" : \"Ab\" , \"x\" : {{ \"y\" : [ 1 , true , null , -2.5e3 ] }} }} ] , \"v\" : 2 }} \n",
+            FP_A.to_uppercase()
+        );
+        assert_eq!(pcrsig_keys(&ws).unwrap()[FP_A], set(&["ab"]));
+        // escapes in strings
+        let esc = format!(r#"{{"sha256":[{{"pcrs":[11],"pkfp":"\u0038{}","pol":"p\u0031","note":"a\"b\\c\/d\ud83d\ude00"}}]}}"#, &FP_A[1..]);
+        assert_eq!(pcrsig_keys(&esc).unwrap()[FP_A], set(&["p1"]));
+        // not PCR 11 alone, or not the sha256 bank: no key
+        assert!(pcrsig_keys(&format!("{{\"sha256\":[{}]}}", e(FP_A, "p1").replace("[11]", "[7,11]"))).unwrap().is_empty());
+        assert!(pcrsig_keys(&format!("{{\"sha1\":[{}]}}", e(FP_A, "p1"))).unwrap().is_empty());
+        // size: checked before parsing
+        let head = "{\"sha256\":[]}";
+        let pad = |n: usize| format!("{head}{}", " ".repeat(n - head.len()));
+        assert!(pcrsig_keys(&pad(PCRSIG_MAX)).is_ok());
+        assert!(pcrsig_keys(&pad(PCRSIG_MAX + 1)).is_err());
+        // deep nesting in an unknown field: no stack overflow (bounded by the size)
+        let _ = pcrsig_keys(&format!("{{\"x\":{}{},\"sha256\":[]}}", "[".repeat(30000), "]".repeat(30000)));
+        let one = e(FP_A, "p1");
+        let doc = |s: &str| format!("{{\"sha256\":[{s}]}}");
+        for bad in [
+            String::new(),
+            "{".into(),
+            "[]".into(),
+            "null".into(),
+            "{\"sha256\":null}".into(),
+            "{\"sha256\":{}}".into(),
+            "{\"sha256\":[1]}".into(),
+            s6[..s6.len() / 2].to_string(),
+            s6[..s6.len() - 1].to_string(),
+            format!("{s6}x"),
+            format!("{s6}}}"),
+            format!("\u{feff}{s6}"),
+            // a field given twice
+            format!("{{\"sha256\":[],\"sha256\":[{one}]}}"),
+            doc(&one.replace("\"pol\"", &format!("\"pkfp\":\"{FP_B}\",\"pol\""))),
+            doc(&one.replace("\"pol\"", "\"pcrs\":[11],\"pol\"")),
+            // a field missing or of another type
+            doc(&one.replace("\"pcrs\":[11],", "")),
+            doc(&one.replace(&format!("\"pkfp\":\"{FP_A}\","), "")),
+            doc(&one.replace("\"pol\":\"p1\",", "")),
+            doc(&one.replace("[11]", "\"11\"")),
+            doc(&one.replace("[11]", "[\"11\"]")),
+            doc(&one.replace("[11]", "[11.0]")),
+            doc(&one.replace("[11]", "[-11]")),
+            doc(&one.replace("[11]", "[4294967307]")),
+            doc(&one.replace(&format!("\"{FP_A}\""), "1")),
+            doc(&one.replace("\"p1\"", "null")),
+            // not JSON
+            doc(&one.replace("[11]", "[11,]")),
+            format!("{{\"sha256\":[{one}],}}"),
+            doc(&one.replace("\"p1\"", "'p1'")),
+            doc(&one.replace("\"p1\"", "\"p\\x31\"")),
+            doc(&one.replace("\"p1\"", "\"\\ud800\"")),
+            doc(&one.replace("\"p1\"", "\"p\u{1}\"")),
+            doc(&one.replace("\"p1\"", "\"p1")),
+            format!("{{\"sha256\":[{one}]/* x */}}"),
+            doc(&one.replace("[11]", "[NaN]")),
+        ] {
+            assert!(pcrsig_keys(&bad).is_err(), "{bad}");
+        }
+        // refused input -> the release is not staged
+        let dup = format!("{{\"sha256\":[],\"sha256\":[{one}]}}");
+        let rep = format!("schema=1\nboot_id=b1\nour_token_keys=0:{SPKI_A}\n");
+        assert!(matches!(header_guard("release 5", true, Some(&rep), "b1", || Ok(dup)), HeaderGuard::Refuse(StageError::EpochNotEnrolled, _)));
+    }
+
     #[test]
     fn epoch_guard_cases() {
         use EpochGuard::*;
         let d = std::env::temp_dir().join(format!("foil-epguard-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        let mut p = Policy { image_id: "x".into(), booted: "3".into(), min_version: "1".into(), foilbird_state: Some(d.clone()), keyring: Arc::new(vec![]), max_file: 1, download_deadline: DOWNLOAD_DEADLINE, booted_epoch: Some(2), var_luks2: true };
+        let mut p = Policy { image_id: "x".into(), booted: "3".into(), min_version: "1".into(), foilbird_state: Some(d.clone()), keyring: Arc::new(vec![]), max_file: 1, download_deadline: DOWNLOAD_DEADLINE, booted_epoch: Some(2), var_luks2: true, header_report: None, boot_id: String::new() };
         let refused = |g: EpochGuard| matches!(g, Refuse(ref t) if t.starts_with("EPOCH_NOT_ENROLLED"));
         // T20b run 1 after raise: only epoch 2 left, release 1 is epoch 1
         std::fs::write(d.join("var-epochs"), "2\n").unwrap();

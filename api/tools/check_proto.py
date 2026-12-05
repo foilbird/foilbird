@@ -285,6 +285,11 @@ def main() -> int:
         rpcs += len(re.findall(r"\brpc\s+\w+", src))
         if re.search(r"\bservice\s", src):
             pkgs[rel] = package(src)
+    # EMERGENCY includes DESTRUCTIVE: the meaning is fixed in the comment of the level itself (api/README.md)
+    for p in files:
+        for line in p.read_text().splitlines():
+            if re.match(r"\s*ACCESS_LEVEL_EMERGENCY\s*=", line) and "EMERGENCY includes DESTRUCTIVE confirmation" not in line:
+                errs.append(f"{p.relative_to(root)}: ACCESS_LEVEL_EMERGENCY: its comment must say EMERGENCY includes DESTRUCTIVE confirmation")
     # Discovery is the versioned package without its version (a rename of the prefix moves both together)
     disc = sorted({p for p in pkgs.values() if UNVERSIONED.match(p)})
     vers = sorted({p for p in pkgs.values() if VERSIONED.match(p)})

@@ -8,7 +8,7 @@
 #
 #   tests/ci/run-stage-errexit.sh      last line "ERREXIT PROBE PASS|FAIL <passed>/<checks>"; exit 0 only on PASS
 #
-# Checks (each: step -> rc -> the FAIL line of the step):
+# Checks (each: step -> rc (0, != 0 or a given rc) -> the FAIL line of the step):
 #   step-seq a step `false; echo after` under run_step: rc != 0, no "after"   (fails if run_step goes back to `step || rc=$?`)
 #   step-pipe a step `false | tee; echo after` under run_step: rc != 0, no "after"
 #   agent-result agent -> result across step processes: agent rc 0 -> result rc 0; agent rc 3 -> result rc != 0 (agent.outcome in
@@ -24,16 +24,20 @@
 #   hosts-ok the same with a container that keeps the lines and unreachable hosts: rc 0
 #   provenance image: provenance of an unreadable apt-pin-inputs.json -> "PROVENANCE FAIL"
 #   provenance-ok provenance of minimal valid inputs: rc 0
+#   summary-missing image: release_summary on an empty output directory, build rc 0 -> rc != 0, "uki-epoch-gate: missing",
+#      "RELEASE SUMMARY FAIL"
+#   summary-failed-build image: release_summary on what a build failing at its credential gate leaves (build-params.txt and
+#      a FAIL cred-gate.txt), build rc 3 -> rc 3 (the build's, not masked), the cred-gate FAIL line still printed
 set -uo pipefail
 top=$(cd "$(dirname "$0")/../.." && pwd)
 t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
 pass=0; total=0
-check() { # check <id> <want: 0|nz> <rc> <output file> [line that must be there] [text that must not be there]
-  local id=$1 want=$2 rc=$3 out=$4 need=${5:-} not=${6:-} ok=1 line
-  if [ "$want" = 0 ]; then [ "$rc" = 0 ] || ok=0; else [ "$rc" != 0 ] || ok=0; fi
-  [ -z "$need" ] || grep -qF -- "$need" "$out" || ok=0
+check() { # check <id> <want: 0|nz|n> <rc> <output file> [lines that must be there, one per line] [text that must not be there]
+  local id=$1 want=$2 rc=$3 out=$4 need=${5:-} not=${6:-} ok=1 line l
+  case $want in 0) [ "$rc" = 0 ] || ok=0 ;; nz) [ "$rc" != 0 ] || ok=0 ;; *) [ "$rc" = "$want" ] || ok=0 ;; esac
+  while IFS= read -r l; do [ -z "$l" ] || grep -qF -- "$l" "$out" || ok=0; done <<< "$need"
   [ -z "$not" ] || ! grep -qF -- "$not" "$out" || ok=0
-  line=$( { [ -n "$need" ] && grep -m1 -F -- "$need" "$out"; } || tail -n 1 "$out")
+  line=$( { [ -n "$need" ] && grep -m1 -F -- "${need%%$'\n'*}" "$out"; } || tail -n 1 "$out")
   total=$((total + 1)); [ $ok = 1 ] && pass=$((pass + 1))
   echo "$([ $ok = 1 ] && echo PASS || echo FAIL) $id: rc=$rc (want ${want/nz/!=0}) | ${line:0:200}"
 }
@@ -119,6 +123,14 @@ check hosts-ok 0 "$rc" "$t/p5"
 echo '{' > "$t/bad.json"; echo '{"components": []}' > "$t/u.json"; echo '{"sets": []}' > "$t/a.json"
 run "$C" "$t/n6" __fn provenance_summary "$t/bad.json" "$t/u.json"; check provenance nz "$rc" "$t/n6" "PROVENANCE FAIL"
 run "$C" "$t/p6" __fn provenance_summary "$t/a.json" "$t/u.json";   check provenance-ok 0 "$rc" "$t/p6" "provenance (apt-pin-inputs.json"
+# summary-missing, summary-failed-build: the release summary of image, on a build that left nothing and on a failed one
+mkdir -p "$t/out7" "$t/out8"
+run "$C" "$t/n7" __fn release_summary "$t/out7" "$t/n7.sum" 0
+check summary-missing nz "$rc" "$t/n7" "uki-epoch-gate: missing"$'\n'"RELEASE SUMMARY FAIL: $t/out7"
+printf 'version=5\nprofile=profiles/k8s-worker\nepoch=2 min_version=5\n' > "$t/out8/build-params.txt"
+printf 'FAIL unit\nCRED-GATE checked=3 fail=1 result=FAIL\n' > "$t/out8/cred-gate.txt"
+run "$C" "$t/n8" __fn release_summary "$t/out8" "$t/n8.sum" 3
+check summary-failed-build 3 "$rc" "$t/n8" "cred-gate: CRED-GATE checked=3 fail=1 result=FAIL"
 
 echo "ERREXIT PROBE $([ $pass = $total ] && echo PASS || echo FAIL) $pass/$total"
 [ $pass = $total ]

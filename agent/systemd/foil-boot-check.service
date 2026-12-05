@@ -9,7 +9,7 @@ Description=Health gate before boot-complete (foilbird)
 # foil-repart: on the first boot the check (and its reboot on failure) waits for the repartitioning, whatever happened to
 # the units that need /var meanwhile; a reboot in the middle stopped foil-repart before it wrote the partition table and
 # the next boot started over (Proxmox HDD, 2026-11-27). foil-repart is skipped on every later boot (/var exists): no wait.
-After=foil-config.service foil-agent.service dbus.socket foil-repart.service
+After=foil-config.service foil-agent.service foil-agent-novar.service foil-var-report.service dbus.socket foil-repart.service
 Before=boot-complete.target
 
 [Service]
@@ -21,6 +21,11 @@ RemainAfterExit=yes
 ExecStart=/usr/bin/foil-agent boot-check --timeout 300
 TimeoutStartSec=330
 FailureAction=reboot
+# 3: /var not opened on a committed entry (no boot counter), or on an assessed one for a node reason of foil-var-bind
+# with the diagnostics API allowed: a reboot would not open it, so the node stays up for diagnostics
+# (foil-agent-novar.service) instead of rebooting; boot-check.result is FAIL. On an assessed entry boot-check writes
+# /run/foilbird/boot-check.no-bless first and systemd-bless-boot is skipped (its drop-in): the entry is not marked good
+SuccessExitStatus=3
 CapabilityBoundingSet=
 AmbientCapabilities=
 NoNewPrivileges=yes

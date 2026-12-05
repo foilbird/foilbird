@@ -10,7 +10,7 @@
 # compressed or not).
 #
 #   channel_up                 check the signature and every listed file, start the server; sets CHANNEL_PORT
-#   channel_down
+#   channel_down               stop the server and the gpg-agent of the verification's home directory
 #   channel_args               foilctl apply arguments of the channel
 #   channel_has <V>            release V is listed (its UKI)
 #   channel_usrhash <V>        usrhash= of the UKI of release V (the root hash its kernel command line pins)
@@ -50,7 +50,13 @@ PY
   log "channel: $d on https://127.0.0.1:$CHANNEL_PORT (guest 10.0.2.2:$CHANNEL_PORT), SHA256SUMS $(sha256sum < "$d/SHA256SUMS" | cut -c1-16) signed"
 }
 
-channel_down() { local f=${WORK:?}/channel/server.pid; [ -s "$f" ] && kill "$(cat "$f")" 2>/dev/null; rm -f "$f"; return 0; }
+channel_down() {
+  local w=${WORK:?}/channel; [ -s "$w/server.pid" ] && kill "$(cat "$w/server.pid")" 2>/dev/null; rm -f "$w/server.pid"
+  # gpg started a gpg-agent for this home directory (--import above); WORK may be kept (KEEP=1), and the agent with it:
+  # stopped explicitly
+  [ -d "$w/gpg" ] && gpgconf --homedir "$w/gpg" --kill all 2>/dev/null
+  return 0
+}
 
 channel_args() { echo --channel "10.0.2.2:${CHANNEL_PORT:?channel_up first}/" --channel-ca "$KEYS/pki/ca.crt"; }
 

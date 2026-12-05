@@ -5,10 +5,12 @@
 //!   foil-agent apply-boot                render configuration at boot
 //!   foil-agent boot-check [--timeout S]  health gate for boot-complete.target
 //!   foil-agent wait-time-sync [--timeout S]  before the first join: wait for the clock
+//!   foil-agent var-report                why /var was not opened (foil-var-report.service)
+//!   foil-agent serve --no-var            diagnostics only, when /var is not mounted (foil-agent-novar.service)
 //!   foil-agent version
 
 use foil_agent::config::{self, Paths};
-use foil_agent::{pb, server, system, update};
+use foil_agent::{bridge, pb, server, system, update};
 use std::sync::Arc;
 use pb::{CheckStatus, ConfigSource};
 use std::path::PathBuf;
@@ -29,12 +31,15 @@ async fn main() -> ExitCode {
         Some("apply-boot") => apply_boot(&paths).await,
         Some("boot-check") => return boot_check(&paths, &args).await,
         Some("wait-time-sync") => return wait_time_sync(&paths, &args).await,
+        Some("var-report") => var_report(&paths),
+        Some("var-absent") => return var_absent(&paths, &args),
+        Some("novar-allowed") => return novar_allowed(&paths),
         Some("version") => {
             let f: Vec<&str> = [(ESP_BRIDGE_TLS, "esp-bridge-tls"), (config::LAB_CRASH_POINTS, "lab-crash-points")].iter().filter(|(on, _)| *on).map(|(_, n)| *n).collect();
             println!("foil-agent {} features: {}", env!("CARGO_PKG_VERSION"), if f.is_empty() { "-".to_string() } else { f.join(",") });
             Ok(())
         }
-        _ => Err("usage: foil-agent serve|apply-boot|boot-check|wait-time-sync|version".into()),
+        _ => Err("usage: foil-agent serve|apply-boot|boot-check|wait-time-sync|var-report|var-absent|novar-allowed|version (serve --no-var: diagnostics only, /var not mounted)".into()),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,
@@ -51,45 +56,76 @@ const TLS_CERT: &str = "agent.tls-cert";
 /// Lab build only (feature `esp-bridge-tls`): TLS material may also come from the ESP bridge.
 const ESP_BRIDGE_TLS: bool = cfg!(feature = "esp-bridge-tls");
 
-/// Directory with agent.tls-cert, agent.tls-key and agent.tls-ca: --tls-dir,
-/// then systemd credentials; the ESP bridge directory only in a lab build.
-fn tls_dir(arg: Option<PathBuf>, creds: Option<PathBuf>, esp: &std::path::Path) -> Result<PathBuf, String> {
+/// Directory with agent.tls-cert, agent.tls-key and agent.tls-ca: --tls-dir (serve passes the bridge's TLS on /var here
+/// once the bridge was consumed), the ESP bridge directory only in a lab build. Never systemd credentials: the units
+/// import none and the kernel command line forbids importing them.
+fn tls_dir(arg: Option<PathBuf>, esp: &std::path::Path) -> Result<PathBuf, String> {
     let esp_dir = ESP_BRIDGE_TLS.then(|| esp.to_path_buf());
-    if let Some(d) = [arg, creds, esp_dir].into_iter().flatten().find(|d| d.join(TLS_CERT).exists()) {
+    if let Some(d) = [arg, esp_dir].into_iter().flatten().find(|d| d.join(TLS_CERT).exists()) {
         return Ok(d);
     }
     if !ESP_BRIDGE_TLS && esp.join(TLS_CERT).exists() {
         return Err(format!(
-            "no TLS material: {} on the ESP is ignored, this build has no ESP fallback (lab feature esp-bridge-tls); \
-             provide --tls-dir or ImportCredential=agent.tls-*",
+            "no TLS material: {} on the ESP is not read here, this build has no ESP fallback (lab feature esp-bridge-tls); \
+             the bridge is read only in the boot that created /var",
             esp.join(TLS_CERT).display()
         ));
     }
     Err(if ESP_BRIDGE_TLS {
-        format!("no TLS material: --tls-dir, ImportCredential=agent.tls-* or {}", esp.display())
+        format!("no TLS material: --tls-dir, the bridge on /var or {}", esp.display())
     } else {
-        "no TLS material: --tls-dir or ImportCredential=agent.tls-*".into()
+        "no TLS material: --tls-dir or the bridge on /var".into()
     })
 }
 
 /// Bridge configuration files read by apply-boot when nothing is persisted.
 const BRIDGE_FILES: [&str; 5] = [config::NODE_HOSTNAME, config::NODE_NETWORK, config::K8S_JOIN, config::K8S_LABELS, config::K8S_TAINTS];
 
-/// Where apply-boot reads the bridge configuration. Lab build (`lab`, feature esp-bridge-tls): the ESP
-/// bridge directory, then systemd credentials, as before. Product build: systemd credentials only; bridge files on the ESP
-/// are returned as ignored (for the journal): the ESP is unauthenticated, and whoever writes it before the first boot
-/// would choose the host name, network, k8s join (token, apiserver), labels and taints (api/registration.md, BRIDGE).
-fn bridge_source(esp: &std::path::Path, creds: &std::path::Path, lab: bool) -> (PathBuf, Vec<&'static str>) {
+/// Where apply-boot reads the bridge configuration when the bridge was not consumed (none on /var). Lab build (`lab`,
+/// feature esp-bridge-tls): the ESP bridge directory, as before. Product build: nowhere (None); bridge files on the ESP
+/// are returned as ignored (for the journal): outside the boot that created /var they are never read.
+fn bridge_source(esp: &std::path::Path, lab: bool) -> (Option<PathBuf>, Vec<&'static str>) {
     if lab {
-        let src = [esp, creds].into_iter().find(|d| d.join(config::NODE_HOSTNAME).exists()).unwrap_or(esp);
-        return (src.to_path_buf(), Vec::new());
+        return (Some(esp.to_path_buf()), Vec::new());
     }
-    (creds.to_path_buf(), BRIDGE_FILES.into_iter().filter(|n| esp.join(n).exists()).collect())
+    (None, BRIDGE_FILES.into_iter().filter(|n| esp.join(n).exists()).collect())
+}
+
+/// Bridge files on the ESP (bridge::run): the boot that created /var reads them, keeps them on /var, writes the marker and
+/// removes them from the ESP; any other boot never reads them, and with the marker present removes them only when they
+/// are exactly the consumed ones. One console line by class. Lab build (esp-bridge-tls): the same, and where the product
+/// leaves the bridge unread the lab still reads the ESP in every boot, as before.
+fn esp_bridge(paths: &Paths) {
+    let var_mounted = paths.live && system::var_mounted();
+    let mut after = |s: bridge::Step| {
+        if let Some(point) = s.crash_point() {
+            config::lab_crash(paths, point);
+        }
+        Ok::<(), std::io::Error>(())
+    };
+    match bridge::run(paths, var_mounted, &mut after) {
+        Ok(bridge::Outcome::NotRead(why)) if ESP_BRIDGE_TLS => {
+            tracing::info!(class = why.class(), "lab build: the ESP bridge is read in every boot; the product would not read it")
+        }
+        Ok(o) => {
+            if let Some(line) = o.line() {
+                println!("{line}");
+                tracing::info!(outcome = ?o, "bridge on the ESP");
+            }
+        }
+        Err(f) => {
+            println!("{}", bridge::failed_line(&f));
+            tracing::error!(step = f.step.name(), class = f.class, detail = %f.detail, "bridge on the ESP: stopped");
+        }
+    }
 }
 
 /// At boot: the configuration applied through the API (persisted in /var)
 /// wins; otherwise the temporary bridge credentials are used as is.
 async fn apply_boot(paths: &Paths) -> Res {
+    // before anything else: the bridge of the boot that created /var is kept on /var and leaves the ESP; any other boot
+    // leaves an offline-placed bridge unread, with the class line
+    esp_bridge(paths);
     if let Some(p) = config::load(paths, false) {
         let errs = config::validate(&p.config);
         if !errs.is_empty() {
@@ -101,21 +137,30 @@ async fn apply_boot(paths: &Paths) -> Res {
         tracing::info!(generation = p.generation, "applied persisted config");
         return Ok(());
     }
-    // Temporary bridge (TEST): systemd credentials; plain files on the ESP in /boot/loader/foilbird/<name> only in a lab build.
-    let creds = std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from).unwrap_or_else(|| paths.credentials.clone());
+    // The bridge: kept on /var by the boot that created it (bridge::run); plain files on the ESP in
+    // /boot/loader/foilbird/<name> in every boot only in a lab build. No systemd credentials.
     // the k8s section of a bridge boot counts as none, as before (the first Apply with k8s asks for a reboot)
     server::record_booted_k8s(paths, None)?;
-    let (src, ignored) = bridge_source(&paths.esp_bridge, &creds, ESP_BRIDGE_TLS);
+    // the bridge consumed in the boot that created /var (kept on /var, marker present) wins over every other source
+    let (src, ignored) = match bridge::var_config_dir(paths) {
+        Some(d) => (Some(d), Vec::new()),
+        None => bridge_source(&paths.esp_bridge, ESP_BRIDGE_TLS),
+    };
     if !ignored.is_empty() {
         tracing::warn!(
             dir = %paths.esp_bridge.display(),
             files = %ignored.join(","),
-            "bridge configuration on the ESP ignored: this build has no ESP fallback (lab feature esp-bridge-tls); \
-             provide systemd credentials (ImportCredential=node.* k8s.*)"
+            "bridge configuration on the ESP not read: only the boot that created /var reads it (lab feature esp-bridge-tls: every boot)"
         );
     }
-    tracing::info!(source = %src.display(), "bridge source");
-    match config::read_bridge(&src)? {
+    let bridge = match &src {
+        Some(d) => {
+            tracing::info!(source = %d.display(), "bridge source");
+            config::read_bridge(d)?
+        }
+        None => None,
+    };
+    match bridge {
         Some(b) => {
             config::install(paths, &b.files, 1, &[])?;
             config::install_hosts(paths, &[])?;
@@ -168,16 +213,125 @@ fn stager(paths: &Paths) -> Arc<update::Stager> {
             max_file: 8 << 30,
             download_deadline: update::DOWNLOAD_DEADLINE,
             booted_epoch: osr.get("FOILBIRD_PCR_EPOCH").and_then(|e| e.parse().ok()),
-            var_luks2: system::var_protection() == pb::VarProtection::Luks2Tpm2,
+            // the same sign as var-selfenroll (the link is not visible here: PrivateDevices=yes), or a LUKS2 dm uuid
+            var_luks2: system::var_luks() || system::var_protection() == pb::VarProtection::Luks2Tpm2,
+            header_report: Some(PathBuf::from(update::HEADER_REPORT)),
+            boot_id: system::read_trim("/proc/sys/kernel/random/boot_id"),
         },
         staging_root: paths.state_dir.join("staging"),
         state: Default::default(),
     })
 }
 
+/// foil-var-report.service (only when /var is not mounted): the cause into /run/foilbird/var-unlock (root only, for
+/// GetHealth), the class and the code on stdout (journal and console).
+fn var_report(paths: &Paths) -> Res {
+    let root = paths.run_dir.parent().and_then(|p| p.parent()).unwrap_or(std::path::Path::new("/")).to_path_buf();
+    let (code, class, detail) = system::var_unlock_cause(&root);
+    config::write_atomic(&paths.run_dir.join("var-unlock"), system::var_unlock_report(code, class, &detail).as_bytes(), 0o600)?;
+    println!("{}", system::var_unlock_line(&root, code, class));
+    Ok(())
+}
+
+/// foil-var-absent.service (after foil-repart, before sysinit), from create's var= of this boot (system::var_absent_action):
+///   absent   no var partition this boot: runtime mask of var.mount, foil-var-unlock and foil-var-plain-refused, then
+///            daemon-reload, then cancel the pending jobs of the two var devices (this order: without the reload the mask
+///            does not apply and a new device job is queued; the reload re-runs the generators and re-pulls var.mount,
+///            which is masked by then). Prints LoadState and FragmentPath of each masked unit; a unit not masked after
+///            the reload fails the service.
+///   unknown  create could not count the var partitions: no mask, the boot waits as before; one console line.
+///   else     nothing.
+/// `--check` (ExecCondition): exit 0 for absent and unknown, 1 otherwise (the service is skipped).
+fn var_absent(paths: &Paths, args: &[String]) -> ExitCode {
+    let root = paths.run_dir.parent().and_then(|p| p.parent()).unwrap_or(std::path::Path::new("/")).to_path_buf();
+    let a = system::var_absent_action(&root);
+    if args.iter().any(|x| x == "--check") {
+        return if a == system::VarAbsent::Nothing { ExitCode::from(1) } else { ExitCode::SUCCESS };
+    }
+    match a {
+        system::VarAbsent::Nothing => ExitCode::SUCCESS,
+        system::VarAbsent::Wait { code, reason } => {
+            println!("{}", system::var_unknown_console(code, &reason));
+            ExitCode::SUCCESS
+        }
+        system::VarAbsent::Mask => match var_absent_mask() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                tracing::error!("{e}");
+                ExitCode::FAILURE
+            }
+        },
+    }
+}
+
+/// foil-agent-novar.service ExecCondition: exit 0 when the diagnostics API may start this boot, 1 when foil-var-bind
+/// refused for PCR 12 (system::novar_allowed); the unit is then skipped.
+fn novar_allowed(paths: &Paths) -> ExitCode {
+    let root = paths.run_dir.parent().and_then(|p| p.parent()).unwrap_or(std::path::Path::new("/")).to_path_buf();
+    // silent: the console line of this case is foil-var-report's (one place)
+    if system::novar_allowed(&root) { ExitCode::SUCCESS } else { ExitCode::from(1) }
+}
+
+/// systemctl <args>; its stdout, or an error with the status and stderr.
+fn systemctl(args: &[&str]) -> Result<String, String> {
+    let o = std::process::Command::new("/usr/bin/systemctl").args(args).output().map_err(|e| format!("systemctl {}: {e}", args.join(" ")))?;
+    if !o.status.success() {
+        return Err(format!("systemctl {}: {}: {}", args.join(" "), o.status, String::from_utf8_lossy(&o.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+fn var_absent_mask() -> Res {
+    let mut mask = vec!["--runtime", "--no-reload", "mask"];
+    mask.extend(system::VAR_ABSENT_MASK);
+    systemctl(&mask)?;
+    systemctl(&["daemon-reload"])?;
+    // a job may finish between the listing and its cancel: each cancel on its own, a failure is printed, not fatal
+    let jobs = system::jobs_of(&systemctl(&["list-jobs", "--no-legend", "--plain"])?, &system::VAR_DEVICES);
+    let mut cancelled = Vec::new();
+    for j in jobs {
+        match systemctl(&["cancel", &j]) {
+            Ok(_) => cancelled.push(j),
+            Err(e) => println!("foilbird: no var partition: cancel of job {j}: {e}"),
+        }
+    }
+    let mut bad = Vec::new();
+    for u in system::VAR_ABSENT_MASK {
+        let (load, frag) = system::load_and_fragment(&systemctl(&["show", "-p", "LoadState", "-p", "FragmentPath", u])?);
+        println!("{}", system::var_absent_unit_line(u, &load, &frag));
+        if load != "masked" {
+            bad.push(u);
+        }
+    }
+    println!("{}", system::var_absent_console(&cancelled));
+    if bad.is_empty() { Ok(()) } else { Err(format!("not masked after daemon-reload: {}", bad.join(" ")).into()) }
+}
+
 async fn serve(paths: &Paths, args: &[String]) -> Res {
+    // Without /var (foil-agent-novar.service): diagnostics only; the agent's state lives under /run, nothing on /var is
+    // read or written, and every RPC but GetInfo, GetHealth, ReadJournal, ReadKernelLog and Reboot is refused.
+    if args.iter().any(|a| a == "--no-var") {
+        server::set_no_var();
+        let mut p = paths.clone();
+        p.state_dir = paths.run_dir.join("novar/foil-agent");
+        p.foilbird_state = paths.run_dir.join("novar/foilbird");
+        std::fs::create_dir_all(&p.state_dir)?;
+        let listen = arg_value(args, "--listen").unwrap_or_else(|| "[::]:7443".into()).parse()?;
+        // the bridge's TLS lives on /var: without it only --tls-dir or (lab) the ESP; foil-agent-novar does not start without
+        // TLS (novar-allowed), so this is reached on a node only in a lab build
+        let dir = tls_dir(arg_value(args, "--tls-dir").map(PathBuf::from), &p.esp_bridge)?;
+        tracing::warn!(tls = %dir.display(), "/var is not mounted: serving diagnostics only");
+        let shutdown = async {
+            let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal");
+            tokio::select! { _ = term.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
+        };
+        let state = server::State { generation: 0, config: None, source: ConfigSource::None, booted_k8s: server::booted_k8s(&p, None) };
+        return server::run(p.clone(), state, stager(&p), None, listen, &dir, shutdown).await;
+    }
     let listen = arg_value(args, "--listen").unwrap_or_else(|| "[::]:7443".into()).parse()?;
-    let dir = tls_dir(arg_value(args, "--tls-dir").map(PathBuf::from), std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from), &paths.esp_bridge)?;
+    // --tls-dir, then the TLS material the bridge left on /var (only with the marker), then (lab) the ESP
+    let arg = arg_value(args, "--tls-dir").map(PathBuf::from).or_else(|| bridge::var_tls_dir(paths));
+    let dir = tls_dir(arg, &paths.esp_bridge)?;
     tracing::info!(tls = %dir.display(), "TLS material");
     let shutdown = async {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal");
@@ -235,10 +389,28 @@ async fn wait_time_sync(paths: &Paths, args: &[String]) -> ExitCode {
     }
 }
 
+/// Exit status of boot-check on a committed entry without /var, or with var-selfenroll failed: `SuccessExitStatus=3` in
+/// foil-boot-check.service.
+const BOOT_CHECK_NO_VAR: u8 = 3;
+
+/// A counted boot (systemd-boot boot counting): the LoaderBootCountPath EFI variable, as in
+/// systemd-bless-boot.service.d/50-foil-counted-only.conf.
+fn boot_counted() -> bool {
+    std::path::Path::new("/sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f").exists()
+}
+
 /// Failures that waiting cannot fix: the image itself is wrong (or its kubelet crash-loops on a joined node;
-/// or an NVIDIA GPU is on PCI and the driver did not load).
+/// or an NVIDIA GPU is on PCI and the driver did not load; or the early boot phase left no token of the booted epoch
+/// opening /var: the record is written once per boot, before sysinit).
 fn hard_failure(checks: &[pb::HealthCheck]) -> bool {
-    checks.iter().any(|c| c.status == CheckStatus::Fail as i32 && matches!(c.name.as_str(), "usr-verity" | "var-mounted" | "kubelet-crashloop" | "gpu"))
+    hard_failure_except(checks, "")
+}
+
+/// A hard failure of a check other than `but`.
+fn hard_failure_except(checks: &[pb::HealthCheck], but: &str) -> bool {
+    checks.iter().any(|c| {
+        c.status == CheckStatus::Fail as i32 && c.name != but && matches!(c.name.as_str(), "usr-verity" | "var-mounted" | "var-selfenroll" | "kubelet-crashloop" | "gpu")
+    })
 }
 
 /// Exit 0 when every required check passes; non-zero on a failure or when
@@ -281,10 +453,58 @@ async fn boot_check(paths: &Paths, args: &[String]) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             CheckStatus::Fail if hard_failure(&checks) || Instant::now() >= deadline => {
+                // /var not opened (foil-var-report wrote why): the console gets the class and the code only, the
+                // detail is in GetHealth
+                let var = system::read_var_unlock(&paths.run_dir.join("var-unlock")).filter(|_| {
+                    checks.iter().any(|c| c.name == "var-mounted" && c.status == CheckStatus::Fail as i32)
+                });
                 for c in checks.iter().filter(|c| c.status == CheckStatus::Fail as i32) {
-                    tracing::error!("boot-check FAIL {}: {}", c.name, c.detail);
+                    match &var {
+                        Some((code, class, _)) if c.name == "var-mounted" => {
+                            let root = paths.run_dir.parent().and_then(|p| p.parent()).unwrap_or(std::path::Path::new("/"));
+                            tracing::error!("boot-check FAIL var-mounted: {}", system::var_unlock_line(root, *code, class))
+                        }
+                        _ => tracing::error!("boot-check FAIL {}: {}", c.name, c.detail),
+                    }
                 }
                 result("FAIL");
+                // without /var a reboot would not open it on a committed entry (no boot counter), nor on an assessed one
+                // for a node reason of foil-var-bind: exit status 3 (success for the unit, no FailureAction), the node
+                // stays up for diagnostics. On an assessed entry the no-bless flag is written first, so systemd-bless-boot
+                // is skipped and the entry is not marked good; if the flag cannot be written, fail (reboot) instead
+                if let Some((code, _, _)) = &var {
+                    let root = paths.run_dir.parent().and_then(|p| p.parent()).unwrap_or(std::path::Path::new("/"));
+                    let counted = boot_counted();
+                    match system::no_var_decide(root, counted) {
+                        Ok(true) if !counted => {
+                            tracing::error!("boot-check: committed entry, /var not opened (code {code}): no reboot, diagnostics only");
+                            return ExitCode::from(BOOT_CHECK_NO_VAR);
+                        }
+                        Ok(true) => {
+                            tracing::error!("boot-check: assessed entry, /var not opened for a node reason (code {code}): no reboot, not blessed, diagnostics only");
+                            return ExitCode::from(BOOT_CHECK_NO_VAR);
+                        }
+                        Ok(false) => {}
+                        Err(e) => tracing::error!("boot-check: no-bless flag not written ({e}): failing instead"),
+                    }
+                }
+                // var-selfenroll (docs/disk-encryption.md, /run/foilbird/var-epoch/early): on a counted entry
+                // the failure rolls back (the previous release's token is not wiped: raise did not run); on a committed
+                // entry there is no previous release to go back to and a reboot would loop: exit status 3, an incident;
+                // only when it is the only hard failure of this boot (with another one, that one's way: failing)
+                if let Some(c) = checks.iter().find(|c| c.name == "var-selfenroll" && c.status == CheckStatus::Fail as i32) {
+                    let class = c.detail.split(": ").next().unwrap_or("");
+                    let other = hard_failure_except(&checks, "var-selfenroll");
+                    if system::selfenroll_decide(boot_counted(), CheckStatus::Fail, other) == system::SelfenrollDecision::NoReboot {
+                        tracing::error!("boot-check: committed entry, var-selfenroll {class}: no reboot, incident");
+                        return ExitCode::from(BOOT_CHECK_NO_VAR);
+                    }
+                    if other {
+                        tracing::error!("boot-check: var-selfenroll {class} with another hard failure: failing");
+                    } else {
+                        tracing::error!("boot-check: counted entry, var-selfenroll {class}: failing, the tries roll back");
+                    }
+                }
                 return ExitCode::FAILURE;
             }
             _ if Instant::now() >= deadline => {
@@ -319,21 +539,24 @@ mod tests {
         let root = std::env::temp_dir().join(format!("foil-tls-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let esp = dir_with_cert(&root, "esp");
-        let creds = dir_with_cert(&root, "creds");
+        let var = dir_with_cert(&root, "var");
         let empty = root.join("empty");
         std::fs::create_dir_all(&empty).unwrap();
-        // credentials win over the ESP in both builds
-        assert_eq!(tls_dir(None, Some(creds.clone()), &esp).unwrap(), creds);
-        assert_eq!(tls_dir(Some(creds.clone()), Some(empty.clone()), &esp).unwrap(), creds);
-        let r = tls_dir(None, Some(empty.clone()), &esp);
+        // --tls-dir (or the bridge's TLS on /var, which serve passes the same way) wins over the ESP in both builds
+        assert_eq!(tls_dir(Some(var.clone()), &esp).unwrap(), var);
+        // no credentials any more: only the ESP of a lab build is left
+        let r = tls_dir(None, &esp);
         if ESP_BRIDGE_TLS {
             assert_eq!(r.unwrap(), esp);
         } else {
             let e = r.unwrap_err();
-            assert!(e.contains("ignored") && e.contains("esp-bridge-tls"), "{e}");
+            assert!(e.contains("not read here") && e.contains("this build has no ESP fallback"), "{e}");
+            assert!(!e.contains("ImportCredential"), "{e}");
         }
-        let e = tls_dir(None, None, &empty).unwrap_err();
-        assert!(e.starts_with("no TLS material"), "{e}");
+        let r = tls_dir(Some(empty.clone()), &esp);
+        assert_eq!(r.is_ok(), ESP_BRIDGE_TLS, "an argument without a certificate does not count");
+        let e = tls_dir(None, &empty).unwrap_err();
+        assert!(e.starts_with("no TLS material") && e.contains("the bridge on /var") && !e.contains("ImportCredential"), "{e}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -341,26 +564,21 @@ mod tests {
     fn bridge_source_by_build() {
         let root = std::env::temp_dir().join(format!("foil-bridge-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let (esp, creds, empty) = (root.join("esp"), root.join("creds"), root.join("empty"));
-        for d in [&esp, &creds, &empty] {
+        let (esp, empty) = (root.join("esp"), root.join("empty"));
+        for d in [&esp, &empty] {
             std::fs::create_dir_all(d).unwrap();
         }
         for n in [config::NODE_HOSTNAME, config::K8S_JOIN] {
             std::fs::write(esp.join(n), "x").unwrap();
         }
-        std::fs::write(creds.join(config::NODE_HOSTNAME), "x").unwrap();
-        // lab build: the ESP first, then credentials, the ESP when neither has a host name (the old order)
-        assert_eq!(bridge_source(&esp, &creds, true), (esp.clone(), vec![]));
-        assert_eq!(bridge_source(&empty, &creds, true), (creds.clone(), vec![]));
-        assert_eq!(bridge_source(&empty, &empty.join("none"), true), (empty.clone(), vec![]));
-        // product build: credentials only, files on the ESP reported as ignored, even with no credentials at all
-        assert_eq!(bridge_source(&esp, &creds, false), (creds.clone(), vec![config::NODE_HOSTNAME, config::K8S_JOIN]));
-        let none = root.join("none");
-        assert_eq!(bridge_source(&esp, &none, false), (none.clone(), vec![config::NODE_HOSTNAME, config::K8S_JOIN]));
-        assert!(config::read_bridge(&none).unwrap().is_none());
-        assert_eq!(bridge_source(&empty, &creds, false), (creds.clone(), vec![]));
+        // lab build: the ESP in every boot
+        assert_eq!(bridge_source(&esp, true), (Some(esp.clone()), vec![]));
+        assert_eq!(bridge_source(&empty, true), (Some(empty.clone()), vec![]));
+        // product build: nowhere (no credentials), files on the ESP reported as ignored
+        assert_eq!(bridge_source(&esp, false), (None, vec![config::NODE_HOSTNAME, config::K8S_JOIN]));
+        assert_eq!(bridge_source(&empty, false), (None, vec![]));
         // this build
-        assert_eq!(bridge_source(&esp, &none, ESP_BRIDGE_TLS).0, if ESP_BRIDGE_TLS { esp.clone() } else { none.clone() });
+        assert_eq!(bridge_source(&esp, ESP_BRIDGE_TLS).0.is_some(), ESP_BRIDGE_TLS);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

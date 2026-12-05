@@ -155,6 +155,12 @@ pub fn uki_osrel(data: &[u8]) -> Result<HashMap<String, String>, String> {
     Ok(kv(&t.replace('"', "")))
 }
 
+/// `.pcrsig` of a UKI: the JSON of its PCR 11 signatures (systemd-measure). Not a signature check.
+pub fn uki_pcrsig(data: &[u8]) -> Result<String, String> {
+    let (sec, _) = pe_sections(data)?;
+    section_text(data, &sec, ".pcrsig").ok_or_else(|| "no .pcrsig section".to_string())
+}
+
 /// `FOILBIRD_PCR_EPOCH` of a UKI (its `.osrel`); None = absent or not a number.
 pub fn uki_epoch(data: &[u8]) -> Result<Option<u32>, String> {
     Ok(uki_osrel(data)?.get("FOILBIRD_PCR_EPOCH").and_then(|e| e.trim().parse().ok()))

@@ -25,10 +25,14 @@ mut "frozen: service Discovery rpc GetApiVersions" $D 's/rpc GetApiVersions/rpc 
 mut "must be the API package without its version" $D 's/^package foilbird.agent;/package foilbird.node;/'
 mut "a service lives in" foilbird/agent/v1alpha1/agent.proto 's/^package foilbird.agent.v1alpha1;/package foilbird.agent.latest;/'
 echo "discovery mutations: $n/10 fail as expected"
+mut "ACCESS_LEVEL_EMERGENCY: its comment must say EMERGENCY includes DESTRUCTIVE confirmation" foilbird/agent/v1alpha1/options.proto 's/; EMERGENCY includes DESTRUCTIVE confirmation$//'
+echo "access level mutation: the EMERGENCY line without \"EMERGENCY includes DESTRUCTIVE confirmation\" fails"
 # MCP level filter: no EMERGENCY RPC is ever published (api/README.md, access levels; T12).
 mcp=$(python3 -I "$d/check_proto.py" --mcp)
 echo "$mcp" | grep -q '^GetInfo ACCESS_LEVEL_READ$' || { echo "mcp filter lost GetInfo"; exit 1; }
 echo "$mcp" | grep -q '^RaiseMinVersion ACCESS_LEVEL_DESTRUCTIVE$' || { echo "mcp filter lost RaiseMinVersion"; exit 1; }
 if echo "$mcp" | grep -q -e EMERGENCY -e '^CollectDiagnostics '; then echo "EMERGENCY rpc in MCP list"; exit 1; fi
+if echo "$mcp" | grep -q '^PostSecureBootUpdate '; then echo "PostSecureBootUpdate in MCP list"; exit 1; fi
+echo "PostSecureBootUpdate not in --mcp"
 grep -q 'rpc CollectDiagnostics' "$d/../proto/foilbird/agent/v1alpha1/agent.proto" || { echo "no EMERGENCY rpc to check"; exit 1; }
 echo "T8 check_proto: ok"

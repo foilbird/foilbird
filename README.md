@@ -60,6 +60,7 @@ Details: [docs/architecture.md](docs/architecture.md); what each security claim 
 | Document | Contents |
 |---|---|
 | [docs/release-notes/v1-alpha.md](docs/release-notes/v1-alpha.md) | what v1-alpha is, what was verified where, known limitations, the deferred GPU check |
+| [docs/release-notes/v1-alpha5.md](docs/release-notes/v1-alpha5.md) | what changed in v1-alpha5: dbx updates that keep `/var`, PCR key epochs, a node without `/var`, the first-boot bridge on the ESP |
 | [docs/architecture.md](docs/architecture.md) | components, boot chain, disk layout, management and update paths, profiles |
 | [docs/threat-model.md](docs/threat-model.md) | each security claim with the decision and the test it rests on |
 | [docs/install.md](docs/install.md) | build an image with your keys and install a node in a virtual machine |

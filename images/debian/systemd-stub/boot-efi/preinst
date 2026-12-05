@@ -1,0 +1,14 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# foilbird-boot-efi: divert the two EFI binaries of Debian's systemd-boot-efi before ours are unpacked. --rename moves
+# Debian's file to <path>.distrib if it is installed already; if Debian's package comes later, dpkg unpacks its file
+# there directly. The image build removes the .distrib files (mkosi.finalize).
+set -e
+case "$1" in
+  install|upgrade)
+    for f in linuxx64.efi.stub systemd-bootx64.efi; do
+      dpkg-divert --package foilbird-boot-efi --add --rename \
+        --divert "/usr/lib/systemd/boot/efi/$f.distrib" "/usr/lib/systemd/boot/efi/$f"
+    done ;;
+esac
+exit 0

@@ -45,20 +45,27 @@ library, no NVIDIA package cache. Images with NVIDIA components are built by eac
 ## Known limitations
 
 **Installation and hardware**
-- A product image takes the agent's TLS material only from systemd credentials. In a virtual machine they are passed as
-  SMBIOS type 11 strings ([install](../install.md)). **On a physical machine v1-alpha has no supported way to pass them**:
-  automatic registration (TPM attestation) is not implemented (decision 0013, Z12).
-- The credentials passed this way are readable by root on the hypervisor and by root on the node (decision 0010).
+- A product image takes the agent's TLS material only from the first-boot bridge on the ESP: the boot that creates
+  `/var` keeps it on `/var`, every later boot reads it from there ([install](../install.md), section 4); the image
+  imports no systemd credentials under Secure Boot. This path is verified in virtual machines only, not on bare metal;
+  automatic registration (TPM attestation) is not implemented (decision 0013, Z12). Changed in v1-alpha5, see
+  [v1-alpha5.md](v1-alpha5.md).
+- The bridge is readable by whoever can read the disk or the image it was written into (root on the hypervisor and its
+  storage included). The first boot keeps it on `/var` and unlinks it from the ESP without overwriting it, so treat the
+  TLS key as known to whoever could read the disk at any time; delete the copies of the image the bridge was written
+  into (`disk.raw`) once the node is installed. After the first boot the node uses the copy on `/var`, readable by root
+  on the node (decision 0010). Changed in v1-alpha5, see [v1-alpha5.md](v1-alpha5.md).
 - A node needs a usable, unique SMBIOS system UUID: the machine-id is derived from it on every boot
   ([docs/image-policy.md](../image-policy.md)).
 
-**Security limits** (addressed in v1-alpha4, see each item)
+**Security limits** (addressed in v1-alpha4 and v1-alpha5, see each item)
 - **v1-alpha limitation:** a control plane's `k8s.init` is passed to `kubeadm init` as given, so on a node without a
   role `ApplyConfig` with it is equivalent to root ([api/README.md](../../api/README.md#rules), "Rules"). Fixed in
   v1-alpha4, see [v1-alpha4.md](v1-alpha4.md).
 - **v1-alpha limitation:** "`/var` is unreadable on a stolen disk" holds for a disk without its machine, not for the
   node itself (disk and TPM together) ([disk-encryption.md](../disk-encryption.md#disks-set-up-before-var-encryption)).
-  Partly fixed in v1-alpha4 (a product image refuses a plain `/var`); what remains: [v1-alpha4.md](v1-alpha4.md).
+  Partly fixed in v1-alpha4 (a product image refuses a plain `/var`); changed in v1-alpha5, what remains:
+  [v1-alpha5.md](v1-alpha5.md).
 - **v1-alpha limitation:** `Reboot` and `Rollback` with a `reason` longer than 200 bytes whose 200th byte falls inside a
   multi-byte (non-ASCII) character stop the agent; systemd restarts it after about 2 s (the delay grows to 60 s on
   repeats). The call does not take effect. Keep reasons short or ASCII. Fixed in v1-alpha4, see
@@ -100,7 +107,8 @@ library, no NVIDIA package cache. Images with NVIDIA components are built by eac
   `--k8s-*` flag.
 - A control plane's `k8s.init` must turn on kube-apiserver audit with the image's policy; the operator cannot change the
   audit policy ([profiles/k8s-worker/README.md](../../profiles/k8s-worker/README.md)).
-- Node TLS material and the first configuration come from systemd credentials prepared by the operator.
+- Node TLS material and, optionally, the first configuration come from the first-boot bridge on the ESP prepared by the
+  operator ([install](../install.md), section 4). Changed in v1-alpha5, see [v1-alpha5.md](v1-alpha5.md).
 
 **Disk and state**
 - All node state (configuration, identity, key epochs, floor) is on `/var`. Losing `/var` or resetting the TPM means

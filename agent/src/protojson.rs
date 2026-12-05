@@ -270,14 +270,15 @@ mod tests {
                 pb::HealthCheck { name: "time-synced".into(), status: pb::CheckStatus::Warn as i32, detail: "a: b\n#c".into() },
             ],
             boot: None,
+            var_protection: None,
         };
         assert_eq!(
             json(&h.to_j(), true),
-            "{\n  \"overall\": \"CHECK_STATUS_WARN\",\n  \"checks\": [\n    {\n      \"name\": \"agent\",\n      \"status\": \"CHECK_STATUS_PASS\",\n      \"detail\": \"ok\"\n    },\n    {\n      \"name\": \"time-synced\",\n      \"status\": \"CHECK_STATUS_WARN\",\n      \"detail\": \"a: b\\n#c\"\n    }\n  ],\n  \"boot\": null\n}"
+            "{\n  \"overall\": \"CHECK_STATUS_WARN\",\n  \"checks\": [\n    {\n      \"name\": \"agent\",\n      \"status\": \"CHECK_STATUS_PASS\",\n      \"detail\": \"ok\"\n    },\n    {\n      \"name\": \"time-synced\",\n      \"status\": \"CHECK_STATUS_WARN\",\n      \"detail\": \"a: b\\n#c\"\n    }\n  ],\n  \"boot\": null,\n  \"varProtection\": null\n}"
         );
         assert_eq!(
             yaml(&h.to_j()),
-            "overall: \"CHECK_STATUS_WARN\"\nchecks:\n  - name: \"agent\"\n    status: \"CHECK_STATUS_PASS\"\n    detail: \"ok\"\n  - name: \"time-synced\"\n    status: \"CHECK_STATUS_WARN\"\n    detail: \"a: b\\n#c\"\nboot: null\n"
+            "overall: \"CHECK_STATUS_WARN\"\nchecks:\n  - name: \"agent\"\n    status: \"CHECK_STATUS_PASS\"\n    detail: \"ok\"\n  - name: \"time-synced\"\n    status: \"CHECK_STATUS_WARN\"\n    detail: \"a: b\\n#c\"\nboot: null\nvarProtection: null\n"
         );
         assert_eq!(yaml(&J::Obj(vec![])), "{}\n");
         assert_eq!(yaml(&J::Obj(vec![("a".into(), J::Arr(vec![J::Arr(vec![J::Num("1".into())])]))])), "a:\n  - - 1\n");

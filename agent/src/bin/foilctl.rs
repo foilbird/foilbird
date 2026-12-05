@@ -269,6 +269,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let r = c.raise_min_version(pb::RaiseMinVersionRequest { expect_booted: Some(pb::Version { image_version: v }) }).await?.into_inner();
                 show(out, &node, &r);
             }
+            // EMERGENCY: a dbx update the booted image carries, by its sha256; the image checks it, the next boot applies it
+            "secureboot-post" => {
+                let v = args.get("--expect-booted").ok_or("--expect-booted VERSION required")?;
+                let variable = match args.get("--variable").as_deref() {
+                    Some("dbx") => pb::SecureBootVariable::Dbx,
+                    Some("db") => pb::SecureBootVariable::Db,
+                    _ => return Err("--variable dbx|db required".into()),
+                };
+                let payload_sha256 = args.get("--sha256").ok_or("--sha256 required")?;
+                let reason = args.get("--reason").unwrap_or_else(|| "foilctl".into());
+                let r = c
+                    .post_secure_boot_update(pb::PostSecureBootUpdateRequest {
+                        expect_booted: Some(pb::Version { image_version: v }),
+                        variable: variable as i32,
+                        payload_sha256,
+                        reason,
+                    })
+                    .await?
+                    .into_inner();
+                show(out, &node, &r);
+            }
             "stage" => {
                 let v = args.get("--target").ok_or("--target required")?;
                 show(out, &node, &c.stage_update(pb::StageUpdateRequest { target: Some(pb::Version { image_version: v }) }).await?.into_inner());

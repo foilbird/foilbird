@@ -275,8 +275,10 @@ secret values, but it is a record of who did what and stays `0600` root.
 
 ## Known gaps (PoC)
 - Lab agent only (`FEATURES=esp-bridge-tls`, `agent/README.md`, "Build"): it reads node configuration from the ESP
-  (`/loader/foilbird/<name>`), which is unauthenticated: whoever can write the disk can change the join target. Accepted
-  for TEST with a 2 h bootstrap token. The product agent ignores it.
+  (`/loader/foilbird/<name>`) in every boot, which is unauthenticated: whoever can write the disk can change the join
+  target. Accepted for TEST with a 2 h bootstrap token. The product agent reads it only in the boot that creates `/var`
+  and leaves it unread in every later boot; before that boot the ESP is not authenticated either (`docs/install.md`,
+  section 4).
 - `staticPodPath` (kubelet configuration from the cluster) points into the persistent `/etc/kubernetes/manifests`;
   it should be off or in the generated `/etc` (nothing persistent outside the listed `/var` paths).
 - `/etc/machine-id` is stable: the initrd writes it from the SMBIOS system UUID on every boot (`/etc` is tmpfs). A node

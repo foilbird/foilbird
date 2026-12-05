@@ -74,5 +74,16 @@ o="$R/usr/lib/os-release"
 if [ -L "$R/etc/initrd-release" ] || [ -e "$R/etc/initrd-release" ]; then
   [ "$(readlink "$R/etc/initrd-release")" = /etc/os-release ] && [ "$(readlink "$R/etc/os-release")" = ../usr/lib/os-release ] \
     || { echo "ERROR: /etc/initrd-release does not resolve to the tree's /usr/lib/os-release" >&2; exit 1; }
+  # The signed PCR 11 policy of the UKI reaches the host only through the initrd: systemd-stub puts it in /.extra, the
+  # rule of 20-systemd-stub.conf copies it to /run/systemd/tpm2-pcr-signature.json (systemd-tmpfiles-setup.service, before
+  # initrd-switch-root.target) and /run carries over. foil-var-bind (create/unlock) reads it before the host's own
+  # tmpfiles run (that one waits for local-fs.target, i.e. /var): without the rule here every node refuses with pcr-sig.
+  t="$R/usr/lib/tmpfiles.d/20-systemd-stub.conf"
+  grep -Eq '^C!?[[:space:]]+/run/systemd/tpm2-pcr-signature\.json[[:space:]].*[[:space:]]/\.extra/tpm2-pcr-signature\.json[[:space:]]*$' "$t" \
+    && [ -f "$R/usr/lib/systemd/system/systemd-tmpfiles-setup.service" ] \
+    && { [ -L "$R/usr/lib/systemd/system/sysinit.target.wants/systemd-tmpfiles-setup.service" ] \
+         || [ -f "$R/usr/lib/systemd/system/sysinit.target.wants/systemd-tmpfiles-setup.service" ]; } \
+    || { echo "ERROR: initrd: no 20-systemd-stub.conf rule for /run/systemd/tpm2-pcr-signature.json or no systemd-tmpfiles-setup.service in sysinit" >&2; exit 1; }
+  echo "initrd: 20-systemd-stub.conf copies tpm2-pcr-signature.json, systemd-tmpfiles-setup.service in sysinit"
 fi
 echo "os-release: $(grep -m1 '^PRETTY_NAME=' "$o") $(grep '^IMAGE_' "$o" | paste -sd' ')"

@@ -23,6 +23,9 @@ usage: foilctl --addr https://HOST:7443 --tls-dir DIR [--server-name NAME] [--on
   reboot     [--reason TEXT] [--expect-staged V]
   rollback   --expect-booted V [--reason TEXT]   (DESTRUCTIVE: back to the previous release, reboots)
   raise      --expect-booted V                   (DESTRUCTIVE: wipes the /var key slots of older epochs, raises the floor)
+  secureboot-post --variable dbx|db --sha256 H --expect-booted V [--reason TEXT]
+             (EMERGENCY: posts a dbx update the booted image carries, by the sha256 of its payload; the next boot
+             applies it; db is refused by the image)
   stage      --target V
   units      [--failed] [--profile]
   services   [--failed]   (= units --profile: the units of the node's profile, with the status of their health check and
@@ -108,6 +111,7 @@ const COMMANDS: &[(&str, &[(&str, Kind)])] = &[
     ("reboot", &[("--expect-staged", Text), ("--reason", Text)]),
     ("rollback", &[("--expect-booted", Text), ("--reason", Text)]),
     ("raise", &[("--expect-booted", Text)]),
+    ("secureboot-post", &[("--variable", OneOf(&["dbx", "db"])), ("--sha256", Text), ("--expect-booted", Text), ("--reason", Text)]),
     ("stage", &[("--target", Text)]),
     ("units", &[("--failed", Bool), ("--profile", Bool)]),
     ("services", &[("--failed", Bool)]),
@@ -224,6 +228,12 @@ fn needs(c: &Cli) -> Result<(), String> {
             need("--expected-generation", "required")?;
         }
         "rollback" | "raise" => need("--expect-booted", "VERSION required")?,
+        // the operator's confirmation of the node: nothing is sent without it
+        "secureboot-post" => {
+            need("--expect-booted", "VERSION required")?;
+            need("--variable", "dbx|db required")?;
+            need("--sha256", "required (the payload's name)")?;
+        }
         "stage" => need("--target", "required")?,
         "collect" => {
             if matches!(c.get("-o").as_deref(), Some("json" | "yaml")) {
@@ -253,6 +263,7 @@ mod tests {
         match cmd {
             "apply" => &["--expected-generation", "1"],
             "rollback" | "raise" => &["--expect-booted", "1"],
+            "secureboot-post" => &["--expect-booted", "1", "--variable", "dbx", "--sha256", "x"],
             "stage" => &["--target", "1"],
             "collect" => &["--out", "/f"],
             _ => &[],
@@ -324,6 +335,10 @@ mod tests {
         assert_eq!(e(&["--failed", "--failed", "units"]), "--failed given twice");
         assert_eq!(e(&["-f", "--follow", "journal"]), "--follow given twice");
         assert_eq!(e(&["rollback"]), "--expect-booted VERSION required");
+        assert_eq!(e(&["--variable", "dbx", "--sha256", "x", "secureboot-post"]), "--expect-booted VERSION required");
+        assert_eq!(e(&["--expect-booted", "1", "--sha256", "x", "secureboot-post"]), "--variable dbx|db required");
+        assert_eq!(e(&["--expect-booted", "1", "--variable", "dbx", "secureboot-post"]), "--sha256 required (the payload's name)");
+        assert_eq!(e(&["--variable", "kek", "secureboot-post"]), "--variable kek: expected one of dbx, db");
         assert_eq!(e(&["stage"]), "--target required");
         assert_eq!(e(&["--channel", "h/", "--expected-generation", "1", "apply"]), "--channel-ca required with --channel");
         assert_eq!(e(&["--hostname", "n", "apply"]), "--expected-generation required");

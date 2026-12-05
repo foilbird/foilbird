@@ -1,0 +1,2 @@
+0001-boot-do-not-accept-boot-inputs-outside-the-signed-UKI-under-Secure-Boot.patch
+0002-sbsign-signingTime-from-SOURCE_DATE_EPOCH.patch

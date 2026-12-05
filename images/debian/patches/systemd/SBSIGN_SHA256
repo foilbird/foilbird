@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# sha256 of the systemd-sbsign that systemd-stub/build.sh --efi builds from BASE and the patches of this directory
+# (0002: signingTime from SOURCE_DATE_EPOCH), in its installed form (out/sbsign/systemd-sbsign; sha256sum format).
+# tools/sbsign-check.sh refuses a build whose mkosi would sign with another file. Written from two equal builds.
+22cc60b2c8b78c97589d290a022680092d94fe1ecbad69fb660d05982c8dc58e  systemd-sbsign

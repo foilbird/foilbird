@@ -26,7 +26,9 @@
 #              verified, apt-pin.py prepare --source-only, mkosi.build builds no module). The agent as in selfcheck; the cache filled from the network
 #              and verified against the COMMITTED locks; ephemeral TEST keys (tests/lib/keys.sh, tmpfs);
 #              images/debian/tools/build-all.sh (the same call as on a build host): lab-gate, build manifest into the log
-#              and its stable sections into the summary
+#              and its stable sections into the summary. The boot package foilbird-boot-efi is built in the same job
+#              (build-all.sh, systemd-stub/build.sh --efi) from the Debian source fetched by the step before the image
+#              (tools/stub-source.py, sha256 of patches/systemd/BASE); its sha256 must be patches/systemd/DEB_SHA256
 #   gpu        the same with the NVIDIA userspace (the image of the reproducible-build criterion), plus: after the fetch both NVIDIA hosts are
 #              made unreachable (host and tools container) and the cache must carry the whole build: fetch again,
 #              refusal probes (apt-pin-test.py: changed .deb in the cache, matching sha256 without a signed chain, ...)
@@ -35,8 +37,8 @@
 #   harness    the harness gate (make test green on a clean runner): branch ci/harness-try-*, tag harness-try-*. The agent
 #              (build-release only: its tests run in the build stages), the cache and TEST keys as in cp; four harness releases of the k8s-worker profile
 #              without NVIDIA userspace (variant cp; tests/README.md "Releases and the channel"): 1 as cp, 2 3 4 with
-#              build-all.sh --image-only (2 version only, 3 + the T7 overlay, 4 epoch 2 / min 4 / pcr-e2), release
-#              epochs 1:1,2:4 on all four; tests/ci/release-channel.sh checks them offline and makes the channel of 2 3 4
+#              build-all.sh --image-only (2 version only, 3 + the T7 overlay, 4 epoch 2 / min 4 / pcr-e2 + pcr-e1:
+#              the transition release), release epochs 1:1,2:4:prev on all four; tests/ci/release-channel.sh checks them offline and makes the channel of 2 3 4
 #              (TEST-signed, it never leaves the job); then make test-container STRICT=1 over every scenario. Nothing is
 #              uploaded; gpu is never built here (no NVIDIA userspace in the harness)
 # Every stage first runs the publication rules without a word list (tests/compliance/oss-gate.py): a FAIL stops the job
@@ -62,7 +64,9 @@ permissions:
   contents: read
 
 env:
-  STAGE: gpu
+  # ci/build-try-*: a branch name ending in -cp builds cp, any other name gpu (ci/harness-try-* and ci/check-* set their
+  # own stage in the first step)
+  STAGE: ${{ endsWith(github.ref_name, '-cp') && 'cp' || 'gpu' }}
   CI_TAG_GLOB: "build-try-*"
   CI_LOG_GROUPS: github
 
@@ -86,7 +90,7 @@ jobs:
           auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
           git -c http.extraHeader="AUTHORIZATION: basic $auth" fetch -q --depth 1 origin "$GITHUB_SHA"
           # the stage of the harness gate comes from the branch (ci/harness-try-*: always harness, tag harness-try-*), so the
-          # commit built is the commit merged; ci/build-try-* takes STAGE from this file and never runs harness; ci/check-*:
+          # commit built is the commit merged; ci/build-try-* takes STAGE from this file (by the branch name) and never runs harness; ci/check-*:
           # always check, no tag (the commit of the branch is checked as it is)
           case "$GITHUB_REF_NAME:$STAGE" in
             ci/harness-try-*:*) tp=harness-try; echo "STAGE=harness" >> "$GITHUB_ENV" ;;
@@ -113,6 +117,11 @@ jobs:
         timeout-minutes: 2
         run: CI_TMP=$RUNNER_TEMP CI_SUMMARY=$GITHUB_STEP_SUMMARY src/ci/run-stage.sh step preflight
 
+      - name: Runner /dev/shm (harness only; tmpfs with exec, for the transition release)
+        if: env.STAGE == 'harness' || startsWith(github.ref_name, 'ci/harness-try-')
+        timeout-minutes: 2
+        run: CI_TMP=$RUNNER_TEMP CI_SUMMARY=$GITHUB_STEP_SUMMARY src/ci/run-stage.sh step shm
+
       - name: Errexit invariant of ci/run-stage.sh (tests/ci/run-stage-errexit.sh, no build)
         if: env.STAGE == 'gate' || env.STAGE == 'selfcheck' || env.STAGE == 'check'
         timeout-minutes: 10
@@ -123,7 +132,7 @@ jobs:
         timeout-minutes: 5
         run: CI_TMP=$RUNNER_TEMP CI_SUMMARY=$GITHUB_STEP_SUMMARY src/ci/run-stage.sh step shsyntax
 
-      - name: Harness check selftest (tests/lib/check_selftest.sh, offline samples, no guest, no build)
+      - name: Harness check, credential gate and UKI phase gate selftests (tests/lib/check_selftest.sh, tests/ci/cred-gate-selftest.sh, tests/ci/uki-phase-gate-selftest.py; offline samples, no guest, no build)
         if: env.STAGE == 'check'
         timeout-minutes: 5
         run: CI_TMP=$RUNNER_TEMP CI_SUMMARY=$GITHUB_STEP_SUMMARY src/ci/run-stage.sh step selftest
@@ -169,6 +178,11 @@ jobs:
         if: env.STAGE == 'lock' && !startsWith(github.ref_name, 'ci/harness-try-')
         timeout-minutes: 90
         run: CI_TMP=$RUNNER_TEMP CI_SUMMARY=$GITHUB_STEP_SUMMARY src/ci/run-stage.sh step lock
+
+      - name: Boot package source (the three Debian files of patches/systemd/BASE, snapshot only, sha256 of BASE)
+        if: (env.STAGE == 'cp' || env.STAGE == 'gpu' || env.STAGE == 'harness' || startsWith(github.ref_name, 'ci/harness-try-')) && steps.agent.outcome == 'success'
+        timeout-minutes: 10
+        run: CI_TMP=$RUNNER_TEMP CI_SUMMARY=$GITHUB_STEP_SUMMARY src/ci/run-stage.sh step stubsrc
 
       - name: Image cp|gpu (k8s-worker; cp without NVIDIA userspace) by build-all.sh, from the committed locks, TEST keys
         id: image

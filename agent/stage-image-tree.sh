@@ -11,13 +11,14 @@ dist=${1:?dist dir}
 rm -rf out && mkdir out && : > out/.keep
 u=out/usr/lib/systemd/system
 install -D -m 0755 "$dist/foil-agent" out/usr/bin/foil-agent
-for f in foil-config.service foil-agent.service foil-boot-check.service; do
+for f in foil-config.service foil-agent.service foil-agent-novar.service foil-boot-check.service; do
     install -D -m 0644 "systemd/$f" "$u/$f"
 done
 install -D -m 0644 systemd/foil-agent.tmpfiles out/usr/lib/tmpfiles.d/foil-agent.conf
 mkdir -p "$u/sysinit.target.wants" "$u/multi-user.target.wants" "$u/boot-complete.target.requires"
 ln -s ../foil-config.service "$u/sysinit.target.wants/foil-config.service"
 ln -s ../foil-agent.service "$u/multi-user.target.wants/foil-agent.service"
+ln -s ../foil-agent-novar.service "$u/multi-user.target.wants/foil-agent-novar.service"
 ln -s ../foil-boot-check.service "$u/multi-user.target.wants/foil-boot-check.service"
 ln -s ../foil-boot-check.service "$u/boot-complete.target.requires/foil-boot-check.service"
 install -D -m 0644 "$dist/foil-agent.cdx.json" out/usr/share/foil-agent/sbom.cdx.json

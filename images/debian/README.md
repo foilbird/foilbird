@@ -30,11 +30,12 @@ cd images/debian
 openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj /CN=<db> -keyout db.key -out db.crt      # once, never committed
 openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj /CN=<pcr> -keyout pcr.key -out pcr.crt   # PCR 11 policy key
 gpg --export <release key fingerprint> > release.gpg                                                # public release key
+printf '1 %s\n' "$(openssl x509 -in pcr.crt -noout -pubkey | openssl pkey -pubin -outform DER | base64 -w0)" > epoch-keys
 tools/apt-pin.py fetch   --conf apt-pin.conf --cache ~/apt-cache                 # only what is missing, then verify
 tools/apt-pin.py prepare --conf apt-pin.conf --cache ~/apt-cache --out-dir mkosi # verify, write mkosi/pinned.conf
 foilbird-initrd/build.sh && recovery/build.sh
 ./build-image.sh --version 1 --output-dir out/1 --release-keyring release.gpg --sb-key db.key --sb-cert db.crt \
-  --pcr-key pcr.key --pcr-cert pcr.crt --epoch 1 --min-version 1 --channel https://updates.example.org/foilbird/ \
+  --pcr-key pcr.key --pcr-cert pcr.crt --epoch-keys epoch-keys --epoch 1 --min-version 1 --channel https://updates.example.org/foilbird/ \
   --include mkosi/pinned.conf
 ```
 
@@ -47,7 +48,8 @@ modules from `nvsrc/`, signed.
 Everything that belongs to a deployment is an argument of `build-image.sh`, not part of the tree: the default update
 channel (`--channel`, optional: without it the node takes its channel from `NodeConfig.update_channel`), the release key
 (`--release-keyring`, exactly one key), the Secure Boot db key (`--sb-key`/`--sb-cert`) and the PCR policy key
-(`--pcr-key`/`--pcr-cert`). A profile is built with `--profile ../../profiles/<name>` and its `--include` files. The
+(`--pcr-key`/`--pcr-cert`) with the public keys of its PCR epochs (`--epoch-keys`, append-only; see
+`docs/disk-encryption.md`). A profile is built with `--profile ../../profiles/<name>` and its `--include` files. The
 script writes `<output-dir>/build-params.txt` (channel, key fingerprints, epoch).
 
 The release keyring ends up as `usr/lib/systemd/import-pubring.gpg` and, with the same content, `import-pubring.pgp`

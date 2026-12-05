@@ -26,15 +26,15 @@ defaults:
 
 jobs:
   # one job per image variant, each on its own runner (disk and time of a gpu bundle: docs/ci-gitlab.md); one failing
-  # variant does not cancel the other
+  # variant does not cancel the other. A branch whose name ends in -cp runs the cp job only; any other name runs both
   offline:
     strategy:
       fail-fast: false
       matrix:
-        variant: [cp, gpu]
+        variant: ${{ endsWith(github.ref_name, '-cp') && fromJSON('["cp"]') || fromJSON('["cp", "gpu"]') }}
     name: offline (${{ matrix.variant }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 160
+    timeout-minutes: 300
     steps:
       - name: Source (this commit and its offline-try tag)
         timeout-minutes: 5
@@ -50,7 +50,7 @@ jobs:
           git checkout -q "$GITHUB_SHA"
 
       - name: Offline stage (online build, bundle, probes, network cut, offline build, compare) of the variant
-        timeout-minutes: 150
+        timeout-minutes: 290
         env:
           TOKEN: ${{ github.token }}
           NL_OFFLINE_VARIANT: ${{ matrix.variant }}

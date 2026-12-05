@@ -276,14 +276,32 @@ mod tests {
     #[test]
     fn table_from_proto() {
         let t: Vec<_> = table().collect();
-        assert_eq!(t.len(), 14);
+        // the expected set comes from the .proto itself (every rpc of service NodeAgent), not from a literal count
+        let proto = include_str!("../../api/proto/foilbird/agent/v1alpha1/agent.proto");
+        let svc = proto.split("\nservice NodeAgent {\n").nth(1).expect("service NodeAgent").split("\n}\n").next().unwrap();
+        let rpcs: Vec<&str> =
+            svc.lines().filter_map(|l| l.trim_start().strip_prefix("rpc ")).map(|l| l.split('(').next().unwrap().trim()).collect();
+        assert!(rpcs.contains(&"PostSecureBootUpdate"), "{rpcs:?}");
+        assert_eq!(t.len(), rpcs.len(), "{rpcs:?}");
+        for n in &rpcs {
+            assert!(t.iter().any(|(m, _, _)| *m == format!("{SVC}{n}")), "{n} not in the table");
+        }
         for (m, l, r) in &t {
             assert_ne!(*l, AccessLevel::Unspecified, "{m}");
             assert!(r.contains(&Role::Operator), "{m}");
         }
         assert_eq!(allowed_roles(&format!("{SVC}CollectDiagnostics")), Some(vec![Role::Operator]));
         assert_eq!(allowed_roles(&format!("{SVC}RaiseMinVersion")), Some(vec![Role::Operator]));
+        assert_eq!(allowed_roles(&format!("{SVC}PostSecureBootUpdate")), Some(vec![Role::Operator]));
+        assert_eq!(level(&format!("{SVC}PostSecureBootUpdate")), Some(AccessLevel::Emergency));
         assert_eq!(level(&format!("{SVC}Rollback")), Some(AccessLevel::Destructive));
+        // PostSecureBootUpdate: the operator only, every other role is refused
+        let psu = format!("{SVC}PostSecureBootUpdate");
+        assert!(decide(&psu, Some(&cert("op", &["operator"], true)), None).is_ok());
+        for ou in ["reader", "diag", "updater", "configurer", "controller"] {
+            let e = decide(&psu, Some(&cert("x", &[ou], true)), None).unwrap_err();
+            assert_eq!(e.code(), tonic::Code::PermissionDenied, "{ou} on PostSecureBootUpdate: {e:?}");
+        }
     }
 
     #[test]
@@ -335,6 +353,8 @@ mod tests {
         let ctl = cert("ctl", &["controller"], true);
         assert!(decide(&format!("{SVC}RaiseMinVersion"), Some(&ctl), None).is_err());
         assert!(decide(&format!("{SVC}CollectDiagnostics"), Some(&ctl), None).is_err());
+        let e = decide(&format!("{SVC}PostSecureBootUpdate"), Some(&ctl), None).unwrap_err();
+        assert_eq!(e.code(), tonic::Code::PermissionDenied, "controller on PostSecureBootUpdate: {e:?}");
         assert!(decide(&format!("{SVC}Rollback"), Some(&ctl), None).is_ok());
     }
 

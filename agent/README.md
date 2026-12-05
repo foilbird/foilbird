@@ -5,9 +5,11 @@ command execution, no shell; diagnostics only through the API.
 
 | Command | Unit | Purpose |
 |---|---|---|
-| `foil-agent apply-boot` | `foil-config.service` (before networkd) | render configuration: the one applied through the API (persisted in `/var/lib/foil-agent`) or, if none, the temporary bridge credentials from `/run/credentials/@system/` |
-| `foil-agent serve` | `foil-agent.service` | API on `:7443`, TLS material from `ImportCredential=agent.tls-*` (`agent.tls-cert`, `agent.tls-key`, `agent.tls-ca`) |
-| `foil-agent boot-check` | `foil-boot-check.service` | health gate before `boot-complete.target` (decision 0003); failure → reboot |
+| `foil-agent apply-boot` | `foil-config.service` (before networkd) | render configuration: the one applied through the API (persisted in `/var/lib/foil-agent`) or, if none, the first-boot bridge kept on `/var` (`/var/lib/foilbird/bridge`) |
+| `foil-agent serve` | `foil-agent.service` | API on `:7443`, TLS material (`agent.tls-cert`, `agent.tls-key`, `agent.tls-ca`) from `--tls-dir`, else from `/var/lib/foilbird/tls` (kept there by the boot that created `/var`, valid only with the marker `bridge-consumed`); a lab build (`esp-bridge-tls`) falls back to the ESP bridge directory. No systemd credentials |
+| `foil-agent serve --no-var` | `foil-agent-novar.service` | only when `/var` is not mounted **and** TLS material exists without it: never in a product build (its TLS lives on `/var`, so the unit does not start and the console says `no diagnostics API`); in a lab build only while the bridge files are on the ESP. Then: GetInfo, GetHealth, ReadJournal, ReadKernelLog and Reboot (through PID1, not logind); every other RPC `FAILED_PRECONDITION`; state under `/run` ([disk-encryption.md](../docs/disk-encryption.md#when-no-token-opens-var-open-question)) |
+| `foil-agent boot-check` | `foil-boot-check.service` | health gate before `boot-complete.target` (decision 0003); failure → reboot, except `var-mounted` on a committed entry when `/var` was not opened (exit status 3, no reboot) |
+| `foil-agent var-report` | `foil-var-report.service` (image) | only when `/var` is not mounted: why, into `/run/foilbird/var-unlock` (root only, GetHealth); the console gets `/var not opened, code N: state=… reason=…` and whether the diagnostics API comes up (no API when PCR 12 is not known to be empty: `security: …`), no detail |
 | `foil-agent wait-time-sync` | `ExecStartPre=` of `foil-kubeadm-join.service` | first join only: wait (120 s) for a synchronized clock, else fail with the reason in `GetHealth` |
 | `foilctl … info\|health\|config\|update-status\|apply\|reboot\|collect` | — | client for diagnostics and lab tests; `collect --out FILE` writes the `EMERGENCY` dump to a 0600 file only. `foilctl --help`: every command and flag (`src/cli.rs`). The command line is checked before any file is read or a connection is made: an unknown flag or command, a flag the command does not take, a missing flag it needs or a flag value the table checks is exit status 2 with the usage; a value read from a file or rejected by the node is status 1, as is a TLS, connection or RPC error |
 
@@ -18,6 +20,16 @@ may call everything, including `EMERGENCY`; `reader` only `READ`. Any other cert
 `EMERGENCY` is `CollectDiagnostics` (the unredacted journal of one boot, at most 20000 entries
 and 3 MiB, truncation reported); every call is logged on the node with the caller's CN and the
 size returned (`audit`), a denied call only as `denied`, before anything is read.
+`PostSecureBootUpdate` is `EMERGENCY` too (EMERGENCY includes DESTRUCTIVE confirmation: it may change state; never via MCP): the agent
+checks the request's shape (sha256 = 64 lowercase hex, DB or DBX, `reason` at most 256 bytes without control characters:
+else `INVALID_ARGUMENT`), the booted version, the commit marker and that no stage or raise runs, then starts the image
+unit `foil-var-epoch@<dbx|db>-<sha256>` and maps its answer: done → OK, a refusal → `FAILED_PRECONDITION` with its
+literal, an error → `INTERNAL`. The agent writes nothing and has no path to efivarfs. `StageUpdate` first starts
+`foil-var-epoch@dbxgate-booted`: an open dbx update refuses it (`FAILED_PRECONDITION`, `dbx-pending`). The health check
+`var-key-slots` shows T' of an open dbx update (`dbx_update_token` of the slots report) as one line, not as an alert.
+From foilctl (operator certificate): `foilctl secureboot-post --variable dbx|db --sha256 <sha256> --expect-booted
+<version> [--reason <text>]`; `--expect-booted` is required, `--variable` other than dbx or db is a usage error, both
+before any call.
 The RPC → level table is generated at build time from the `.proto` options.
 
 ## Boot confirmation
@@ -149,6 +161,13 @@ and verifies it there: detached OpenPGP signature of `SHA256SUMS` against
 (UKI, `/usr`, verity, verity signature), version policy (`FOILBIRD_MIN_VERSION` in
 os-release or `/var/lib/foil-agent/min-version`, T3; the TPM NV counter in the
 product), and that the current boot is confirmed and nothing else is staged.
+On a LUKS2 `/var` the staged UKI must also open it: one of the node's own `systemd-tpm2` tokens (the image's report of
+the header of this boot, `/run/foilbird/var-epoch/slots`, `our_token_keys=`) must be of a key that signs, in the sha256
+bank for PCR 11, every policy the UKI's `.pcrsig` signs at all (each of its boot phases); none -> `FAILED` with
+`STAGE_ERROR_EPOCH_NOT_ENROLLED`; the report missing, of another boot or not understood -> `STAGE_ERROR_HEADER_REPORT`.
+Nothing is enrolled: a transition release of a new PCR epoch (`prev`, `docs/disk-encryption.md`) is signed by the
+previous epoch's key too and adds its own token in its first boot's early phase; any other release of a new epoch is
+refused here.
 Only then `staging/current` is pointed at the release and the platform
 installer writes the inactive slot (the image's `staged` sysupdate component
 reads from there). Refusals are
@@ -173,8 +192,8 @@ operation, `StageUpdate`, `Reboot`) are refused, which never lasts longer than t
 `Reboot` available. A stage keeps `Reboot` without `expect_staged` while it downloads or verifies (nothing outside
 staging is written yet; the reboot ends the download and the next agent start removes the unfinished `<v>.partial`);
 `Reboot` with `expect_staged`, `Rollback`, `RaiseMinVersion` and another `StageUpdate` are refused then, at most until
-the download deadline. While its units enroll or install, `Reboot` is refused as well, at most for their limits
-(`foil-var-epoch@` 5 min, `foil-install@` 45 min). In the release build (`panic = "abort"`) a panic aborts the agent; systemd restarts it (`foil-agent.service`:
+the download deadline. While its unit installs, `Reboot` is refused as well, at most for its limit
+(`foil-install@` 45 min). In the release build (`panic = "abort"`) a panic aborts the agent; systemd restarts it (`foil-agent.service`:
 `Restart=always`, `RestartSec=2`, `RestartSteps=5`, `RestartMaxDelaySec=60`, `StartLimitIntervalSec=0`: it never
 gives up, the delay between restarts grows from 2 s to 60 s) and the operation state is recovered from the ESP (below). In an unwinding build (the
 tests) a panic in the operation's task ends it as `FAILED` ("operation task panicked") and frees the slot.
@@ -208,18 +227,20 @@ environment for `./build-release.sh` (no rustup; `CARGO_HOME` with the vendored 
 The vendored crates are installed where an online build extracts crates.io crates (`$CARGO_HOME/registry/src/...`), so
 both builds run with the same compiler flags and the binaries do not depend on where the inputs were unpacked.
 
-`FEATURES=esp-bridge-tls ./build-release.sh` builds the **lab** agent: it also
-takes its TLS material and, with no persisted configuration, the bridge
-configuration (`node.hostname`, `node.network`, `k8s.join`, `k8s.node-labels`,
-`k8s.node-taints`) from `/boot/loader/foilbird` on the ESP (PoC bridge,
-`../api/registration.md`). The default build is the product one: it ignores
-TLS material on the ESP and does not start without `ImportCredential=agent.tls-*`
-or `--tls-dir`, saying so in the journal; `apply-boot` reads the bridge
-configuration from systemd credentials only and logs bridge files found on the
-ESP as ignored (whoever writes the unauthenticated ESP before the first boot
-would otherwise choose the network and the k8s join). `foil-agent version` and `dist/FEATURES`
-show which one a binary is. Until registration exists, images for real nodes
-(Secure Boot + TPM, where stub credentials are refused) need the lab build.
+The first-boot bridge is a set of files in `/boot/loader/foilbird` on the ESP:
+the TLS material (`agent.tls-cert`, `agent.tls-key`, `agent.tls-ca`) and,
+optionally, the bridge configuration (`node.hostname`, `node.network`,
+`k8s.join`, `k8s.node-labels`, `k8s.node-taints`; `../api/registration.md`).
+The product agent reads it in one boot only, the one whose early phase created
+and opened `/var`: it keeps the files in `/var/lib/foilbird` (`tls/`,
+`bridge/`), writes the marker `bridge-consumed` and then removes them from the
+ESP. Every other boot leaves bridge files unread and logs them by class
+(whoever writes the unauthenticated ESP would otherwise choose the node's
+identity, network and k8s join). No systemd credentials: the units import
+none, and the image's kernel command line turns their import off.
+`FEATURES=esp-bridge-tls ./build-release.sh` builds the **lab** agent: it
+also takes its TLS material and the bridge configuration from the ESP in every
+boot. `foil-agent version` and `dist/FEATURES` show which one a binary is.
 
 Units in `systemd/`; the image installs them to `/usr/lib/systemd/system`,
 `foil-agent.tmpfiles` to `/usr/lib/tmpfiles.d/foil-agent.conf`, the preset to

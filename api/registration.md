@@ -10,7 +10,7 @@ independently. It becomes `proto/foilbird/registration/v1/` when stage 5 starts.
 |---|---|---|
 | `REGISTRATION` | no node certificate in `/var/lib/foil-agent/identity/` | NodeAgent API is **not** served; the agent runs the registration client and reports progress on the console |
 | `OPERATIONAL` | valid node certificate | NodeAgent over mTLS with the node certificate |
-| `BRIDGE` | TEST only, lab build (`--features esp-bridge-tls`): `agent.tls-*` and the bridge configuration (`node.*`, `k8s.*`) in `/boot/loader/foilbird` | as today; goes away with registration. A product build ignores the ESP (TLS material and configuration) and refuses to start without credentials |
+| `BRIDGE` | `agent.tls-*` and the bridge configuration (`node.*`, `k8s.*`) in `/boot/loader/foilbird` on the ESP, written before the first boot | as today; goes away with registration. A product build reads them only in the boot that created `/var`, keeps them on `/var` and removes them from the ESP (`agent/README.md`); a lab build (`--features esp-bridge-tls`) reads the ESP in every boot |
 
 ## Exchange (agent → registration service, server-authenticated TLS)
 The registration endpoint and its CA certificate come from the image (or, in

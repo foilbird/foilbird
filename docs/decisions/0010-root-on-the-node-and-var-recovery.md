@@ -32,8 +32,8 @@ the design considers, what holds against each of them, and, in the same place, w
 | the API gives each role only its level | mutual TLS, role in the client certificate's OU (`agent/README.md`, "Authorization"); every call audited | B |
 | the update channel cannot install what the release key did not sign | signed `SHA256SUMS`, checked by the agent and again by the installer (decision 0002) | D |
 | an older release cannot open `/var` after a raise | PCR key epochs: the raise wipes the older epochs' key slots; raise and enroll decide only on data signed by the release key in `/usr` (`docs/disk-encryption.md`, "Units (image) and files") | A, D |
-| `/var` is unreadable on a stolen disk | LUKS2, one TPM2 slot, policy PCR 7 + signed PCR 11 policy | C |
-| a written ESP gives no TLS material or configuration to a product build | the product agent ignores TLS material and configuration on the ESP; reading them is a lab-only feature (`agent/README.md`, "Build") | C |
+| `/var` is unreadable on a stolen disk | LUKS2, one TPM2 slot, policy PCR 7 + signed PCR 11 policy for the early boot phases only; the volume is bound to the node's TPM when it is created (`docs/disk-encryption.md`) | C |
+| a written ESP gives no TLS material or configuration to a product build after its first boot | the product agent reads the first-boot bridge on the ESP only in the boot that creates `/var` and leaves bridge files unread in every later boot; reading them in every boot is a lab-only feature (`agent/README.md`, "Build"). Before the first boot the ESP is not authenticated ([install](../install.md), section 4) | C |
 
 "No exec over the API" holds for a control plane's `k8s.init` too: it is checked against an allowlist and rendered by
 the agent, not passed to `kubeadm init` as given, and the first control plane configuration of a node needs the
@@ -41,23 +41,29 @@ the agent, not passed to `kubeadm init` as given, and the first control plane co
 a controller can change registry mirrors of a configured control plane, and later image pulls of its components come
 from that mirror ([api/README.md](../../api/README.md#rules), "Rules").
 
-> **v1-alpha limitation**: "`/var` is unreadable on a stolen disk": this holds for a disk without its machine. With
-> physical access to the node itself (disk and TPM together), refusing a plain `/var` does not yet protect it; closing
-> this needs TPM policy changes, planned ([disk-encryption.md](../disk-encryption.md#disks-set-up-before-var-encryption)).
+> **Changed in v1-alpha5:** the node opens only the `/var` it created and bound to its TPM at its first boot, and after
+> the early boot phase the TPM no longer unseals `/var`
+> ([disk-encryption.md](../disk-encryption.md#disks-set-up-before-var-encryption)). Verified in virtual machines only.
+> Not covered: an older signed release booted from the ESP still accepts a plain `/var` (it gets none of the node's
+> data); a rollback of dbx is not detected; root on the running node can still read the key of the open `/var` from
+> memory; attacks on the TPM bus or on memory.
 
 ## Limits: what root on a running node can do
 
 These are not bugs to be fixed in v1-alpha. Some have no fix without remote attestation.
 
-1. **Everything the node can.** Root reads `/var` (Kubernetes credentials, workload data), the agent's TLS key in
-   `/run/credentials` (`systemd.exec(5)`, "Credentials"), and can answer API calls in the agent's name. On a virtual
-   machine the same credentials are SMBIOS type 11 strings (`smbios-type-11(7)`): readable from the SMBIOS table
-   (`/sys/firmware/dmi`) by root on the node and from the machine's configuration by root on the hypervisor (assumed
-   from how the credentials are passed; not demonstrated by a test).
-2. **It keeps the `/var` key.** While the booted release runs, the TPM policy is satisfied: root can unseal the key of the
-   current slot and later open `/var` offline with the node's own slot. No reconciliation of key slots can see this
-   (assumed from the policy design; not demonstrated by a test). Only a key change helps: a new epoch (enroll, then
-   raise), or re-encryption when the node is reinstalled.
+1. **Everything the node can.** Root reads `/var` (Kubernetes credentials, workload data), the agent's TLS key among
+   them (kept on `/var` by the boot that created it, `agent/README.md`), and can answer API calls in the agent's name.
+   The TLS material was written onto the ESP of the disk image: whoever can read the disk or that image can read it,
+   root on the hypervisor and its storage included; the first boot unlinks it from the ESP without overwriting it
+   ([install](../install.md), section 4). The image imports no systemd credentials under Secure Boot.
+2. **It keeps the `/var` key.** In a product build the TPM no longer unseals `/var` after the early boot phase (the
+   release is signed for the early phases only; every boot records a read-only test of this,
+   `/run/foilbird/var-epoch/runtime`, [disk-encryption.md](../disk-encryption.md)); a lab build signed for every phase
+   (`--pcr-phases all`) still unseals it. The key of the open `/var` stays in kernel memory, so root that reads it, or a
+   key unsealed on a release before v1-alpha5, still opens `/var` offline later with the node's own slot; no
+   reconciliation of key slots can see this. Only a key change helps: a new epoch (enroll, then raise), or re-encryption
+   when the node is reinstalled.
 3. **It can replace the only TPM2 slot** with one of its own that claims the same public key in the token's JSON. By
    LUKS2 metadata the two cannot be told apart (assumed from the slot selection of raise, `docs/disk-encryption.md`,
    "Units (image) and files": a token is kept by the key it names; not demonstrated by a test). This needs remote
@@ -93,8 +99,8 @@ on that disk; this does not undo anything already read.
 
 **v1-alpha:** `/var` has one TPM2 key slot and no recovery key. After a TPM reset (firmware update that clears it,
 board replacement, TPM clear) or a lost key slot, no release opens `/var`. Without `/var` the boot check fails and the
-node reboots repeatedly, also on a committed entry (a known limitation, a fix is planned); the only recovery is a
-reinstall (`docs/disk-encryption.md`, "When no token opens /var"). All node
+node stays up for diagnostics only (no reboot loop on a committed entry; nothing is repaired automatically); the only
+recovery is a reinstall (`docs/disk-encryption.md`, "When no token opens /var"). All node
 state is on `/var`, so the node's configuration and identity are lost with it.
 
 **Direction for v1** (decision 0013, Z4 and Z10; not implemented):

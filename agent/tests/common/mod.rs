@@ -112,6 +112,11 @@ pub fn stager(channel: PathBuf, staging: PathBuf, min: &str, mock: Arc<Mock>) ->
 }
 
 pub fn stager_with(channel: PathBuf, staging: PathBuf, min: &str, mock: Arc<Mock>, foilbird: Option<PathBuf>) -> Arc<update::Stager> {
+    stager_var(channel, staging, min, mock, foilbird, false, None)
+}
+
+/// As `stager_with`, on a node whose /var is LUKS2 (`luks`) with the image's header report at `report` (boot id "b1").
+pub fn stager_var(channel: PathBuf, staging: PathBuf, min: &str, mock: Arc<Mock>, foilbird: Option<PathBuf>, luks: bool, report: Option<PathBuf>) -> Arc<update::Stager> {
     let mock: Arc<dyn Platform> = mock;
     Arc::new(update::Stager {
         channel: Some(Arc::new(update::DirChannel(channel))),
@@ -126,7 +131,9 @@ pub fn stager_with(channel: PathBuf, staging: PathBuf, min: &str, mock: Arc<Mock
             max_file: 1 << 20,
             download_deadline: update::DOWNLOAD_DEADLINE,
             booted_epoch: Some(1),
-            var_luks2: false,
+            var_luks2: luks,
+            header_report: report,
+            boot_id: "b1".into(),
         },
         staging_root: staging,
         state: Default::default(),

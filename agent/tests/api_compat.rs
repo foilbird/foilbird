@@ -436,6 +436,12 @@ impl pb::node_agent_server::NodeAgent for OtherRelease {
     ) -> Result<tonic::Response<pb::RaiseMinVersionResponse>, tonic::Status> {
         Err(tonic::Status::unimplemented("stand-in"))
     }
+    async fn post_secure_boot_update(
+        &self,
+        _: tonic::Request<pb::PostSecureBootUpdateRequest>,
+    ) -> Result<tonic::Response<pb::PostSecureBootUpdateResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("stand-in"))
+    }
     async fn list_units(&self, _: tonic::Request<pb::ListUnitsRequest>) -> Result<tonic::Response<pb::ListUnitsResponse>, tonic::Status> {
         Err(tonic::Status::unimplemented("stand-in"))
     }

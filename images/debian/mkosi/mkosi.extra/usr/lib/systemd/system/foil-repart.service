@@ -9,21 +9,30 @@
 # then matches what systemd-gpt-auto-generator looks for, and it adds its own systemd-cryptsetup@var.service, which
 # races with foil-var-unlock and fails (dev-mapper-var.device depends on it). Seen on Debian 257, 15.11.
 [Unit]
-Description=First boot: create slot B and the TPM-bound /var
+Description=First boot: create slot B and the TPM-bound /var, bind it in the TPM
 DefaultDependencies=no
 ConditionVirtualization=!container
 ConditionPathExists=!/dev/disk/by-partlabel/var
 Wants=tpm2.target
 After=tpm2.target systemd-tpm2-setup-early.service systemd-udev-trigger.service
-Before=foil-var-unlock.service shutdown.target
+# The NV binding is written with a policy signed for the early boot phases only (PCR 11): before the sysinit phase is
+# measured, not by the implicit order through var.mount
+Before=foil-var-unlock.service systemd-pcrphase-sysinit.service shutdown.target
+# /run/systemd/tpm2-pcr-signature.json (the signed PCR 11 policy foil-var-bind reads) is put there by the initrd:
+# usr/lib/tmpfiles.d/20-systemd-stub.conf (systemd 257.13-1~deb13u1), rule
+#   C /run/systemd/tpm2-pcr-signature.json ... /.extra/tpm2-pcr-signature.json
+# is copied by systemd-tmpfiles-setup.service of the initrd before initrd-switch-root.target, and /run carries over
+# (the initrd build fails without that rule: tools/no-interpreters.finalize). No After= on systemd-tmpfiles-setup.service
+# of the host: it is After=local-fs.target, a cycle through local-fs -> var.mount -> this unit. Without the file
+# foil-var-bind refuses (reason pcr-sig).
 Conflicts=shutdown.target
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-# TPM2 policy: keep equal to ENROLL_PCRS / ENROLL_PUBKEY_PCRS in tools/foil-var-epoch.c (raise keeps only a token with it)
-ExecStart=/usr/bin/systemd-repart --dry-run=no --seed=random --definitions=/usr/lib/foilbird/repart.d --tpm2-device=auto --tpm2-pcrs=7 --tpm2-public-key=/usr/lib/foilbird/pcr-key.pem --tpm2-public-key-pcrs=11
-SuccessExitStatus=76 77
+# systemd-repart with the TPM2 policy of tools/foil-tpm-policy.h (raise keeps only a token with it), then the NV binding of
+# the new volume (foil-var-bind create). An NV index without a var partition: /var is not created (installed before).
+ExecStart=/usr/libexec/foil-var-bind create
 TimeoutStartSec=300
 StandardOutput=journal+console
 StandardError=journal+console

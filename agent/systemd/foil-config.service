@@ -15,16 +15,18 @@ StandardError=journal+console
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/bin/foil-agent apply-boot
-# Bridge (TEST only): plain files in /boot/loader/foilbird/<name> on the ESP, read only;
-# systemd credentials (SMBIOS, kernel command line) as the second source.
-ImportCredential=node.*
-ImportCredential=k8s.*
+# Bridge: plain files in /boot/loader/foilbird/<name> on the ESP, read only by the boot that created /var and kept on
+# /var (below); a lab build reads the ESP in every boot. No systemd credentials: the image never imports them.
 # sethostname(2) needs CAP_SYS_ADMIN; nothing else.
 CapabilityBoundingSet=CAP_SYS_ADMIN
 AmbientCapabilities=
 NoNewPrivileges=yes
 ProtectSystem=strict
 ReadWritePaths=/run/foilbird -/run/systemd/network -/run/systemd/timesyncd.conf.d
+# First-boot bridge: in the boot that created /var the agent keeps it in /var/lib/foilbird/{tls,bridge},
+# writes the marker /var/lib/foilbird/bridge-consumed, then removes the bridge files from the ESP; later boots remove them
+# only when they are the consumed ones. Absent paths (no /var, no bridge directory) are skipped.
+ReadWritePaths=-/var/lib/foilbird -/boot/loader/foilbird
 ReadOnlyPaths=-/var/lib/foil-agent
 ProtectHome=yes
 PrivateTmp=yes

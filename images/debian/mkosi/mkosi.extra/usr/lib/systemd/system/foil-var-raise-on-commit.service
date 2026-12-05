@@ -1,0 +1,23 @@
+# docs/disk-encryption.md: a release of a PCR epoch >= 2 (os-release FOILBIRD_RAISE_ON_COMMIT=1, written by
+# mkosi.finalize) raises the node's floor itself, strictly after its commit: once foil-boot-committed wrote
+# /var/lib/foilbird/committed/<IMAGE_VERSION> (the release passed the health gate), foil-var-epoch@raise-<v> wipes the key
+# slots of older epochs and writes the floor, as RaiseMinVersion does. `systemctl start` waits for the job and fails
+# unless raise ended in result=ok (or noop: /var not TPM-bound); only then the marker /var/lib/foilbird/raised/<v> is
+# written and synced. A refused or failed raise, or a power loss before the marker, is retried at the next boot of the
+# same release; raise is idempotent (a repeated one wipes nothing). Before the commit nothing runs.
+[Unit]
+Description=Raise the /var key floor after the commit of the booted release
+After=foil-boot-committed.service foil-var-epoch@sync-booted.service
+RequiresMountsFor=/var
+ConditionOSRelease=FOILBIRD_RAISE_ON_COMMIT=1
+ConditionPathExists=/var/lib/foilbird/committed/%A
+ConditionPathExists=!/var/lib/foilbird/raised/%A
+
+[Service]
+Type=oneshot
+StateDirectory=foilbird/raised
+ExecStart=/usr/bin/systemctl start foil-var-epoch@raise-%A.service
+ExecStart=/usr/bin/touch /var/lib/foilbird/raised/%A
+ExecStart=/usr/bin/sync -f /var/lib/foilbird/raised/%A
+StandardOutput=journal+console
+StandardError=journal+console

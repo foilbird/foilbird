@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""ukify for build-image.sh --pcr-phases early: the PCR 11 policy of the UKI is signed for the early boot phases only.
+
+mkosi has no setting for the phases: it runs `python3 <ukify> build ...` with --pcr-private-key/--pcr-public-key, and
+ukify then signs every phase (enter-initrd, enter-initrd:leave-initrd, ...:sysinit, ...:ready). build-image.sh puts this
+directory first in mkosi's binary search path (--extra-search-path) only for an early build; this wrapper adds
+--phases=enter-initrd,enter-initrd:leave-initrd once per --pcr-private-key (ukify requires as many --phases= as keys)
+and runs the real ukify of the tools tree with the same interpreter. Nothing else changes: same keys, same Secure Boot
+signing, same sections.
+
+A transition release (build-image.sh --pcr-prev-key): build-image.sh runs a copy of this wrapper from a directory of
+its own with prev.key (the PCR key of the epoch before, private) and own.pub (the release's PCR key, public) next to it.
+The wrapper then adds that key as a second --pcr-private-key (signed for the early phases too) and --pcrpkey=own.pub, so
+that .pcrpkey stays the release's key whatever ukify would pick among two keys. No --pcr-public-key is added: ukify pairs
+public keys with private keys by position, and mkosi passes none for a key file (ukify derives it from the private key).
+
+Fail-closed: no real ukify in the tools tree, `build` with --phases already given (the caller and this wrapper would
+disagree), a number of --pcr-private-key from the caller other than KEYS (mkosi passes the one PCR key of the release),
+or, with prev.key, own.pub missing or --pcrpkey/--pcr-public-key already given -> exit 2, no UKI. The added arguments
+are printed to stderr (the build log; key paths, never key material). Other ukify commands pass through unchanged.
+"""
+import os
+import sys
+
+REAL = "/usr/lib/systemd/ukify"
+EARLY = "enter-initrd,enter-initrd:leave-initrd"
+KEYS = 1
+
+
+def main(argv):
+    a = list(argv)
+    if not os.path.isfile(REAL):
+        print("ukify-early: %s missing in the tools tree" % REAL, file=sys.stderr)
+        return 2
+    if a and a[0] == "build":
+        if any(x == "--phases" or x.startswith("--phases=") for x in a):
+            print("ukify-early: --phases given by the caller; refusing to guess which phases are meant", file=sys.stderr)
+            return 2
+        n = sum(1 for x in a if x == "--pcr-private-key" or x.startswith("--pcr-private-key="))
+        if n != KEYS:
+            print("ukify-early: %d --pcr-private-key, expected %d: refusing" % (n, KEYS), file=sys.stderr)
+            return 2
+        add = []
+        here = os.path.dirname(os.path.abspath(sys.argv[0]))
+        prev, own = os.path.join(here, "prev.key"), os.path.join(here, "own.pub")
+        if os.path.exists(prev):
+            if not os.path.isfile(own):
+                print("ukify-early: %s without %s: refusing" % (prev, own), file=sys.stderr)
+                return 2
+            if any(x.split("=", 1)[0] in ("--pcrpkey", "--pcr-public-key") for x in a):
+                print("ukify-early: --pcrpkey or --pcr-public-key given by the caller next to a previous key: refusing", file=sys.stderr)
+                return 2
+            add += ["--pcr-private-key=" + prev, "--pcrpkey=" + own]
+            n += 1
+        add += ["--phases=" + EARLY] * n
+        a += add
+        print("ukify-early: added %s (PCR 11 policy for the early phases only, %d key(s))" % (" ".join(add), n), file=sys.stderr)
+    os.execv(sys.executable, [sys.executable, REAL] + a)
+    return 127
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,45 @@
+Description: boot: do not accept boot inputs outside the signed UKI under Secure Boot
+ With Secure Boot enabled, systemd-stub accepts no boot input that the
+ signed UKI does not cover. With Secure Boot disabled (including setup
+ and audit mode) the behaviour is unchanged.
+Author: The Foilbird Authors
+Forwarded: not-needed
+Last-Update: 2026-11-30
+---
+--- a/src/boot/stub.c
++++ b/src/boot/stub.c
+@@ -777,6 +777,10 @@
+         if (is_confidential_vm())
+                 return;
+ 
++        /* Under Secure Boot accept no boot input the signed UKI does not cover. */
++        if (secure_boot_enabled())
++                return;
++
+         const char *extra = smbios_find_oem_string("io.systemd.stub.kernel-cmdline-extra");
+         if (!extra)
+                 return;
+@@ -823,6 +827,11 @@
+         assert(sysext_measured);
+         assert(confext_measured);
+ 
++        /* Under Secure Boot accept no boot input the signed UKI does not cover. initrds[] and the flags stay
++         * as run() initialized them, the same state as when there is nothing to pick up. */
++        if (secure_boot_enabled())
++                return;
++
+         if (pack_cpio(loaded_image,
+                       /* dropin_dir= */ NULL,
+                       u".cred",
+@@ -1021,6 +1030,11 @@
+         assert(ucode_addons);
+         assert(n_ucode_addons);
+ 
++        /* Under Secure Boot accept no boot input the signed UKI does not cover. The arrays stay as run()
++         * initialized them (NULL, 0), the same state as when there is nothing to pick up. */
++        if (secure_boot_enabled())
++                return;
++
+         err = load_addons(
+                         image,
+                         loaded_image,

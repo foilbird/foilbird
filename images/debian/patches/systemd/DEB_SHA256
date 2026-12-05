@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# sha256 of the foilbird-boot-efi package that systemd-stub/build.sh --efi builds from BASE and the patches of this
+# directory (sha256sum format). build-image.sh (tools/stub-gate.py --deb-sha256) refuses an image whose package is not
+# listed here under its own name with this sha256. Written from two equal builds of the package (reproducible build).
+d9a57802c7da6745aa58e4ddfc755f27cb5990d560a8c60b9888758e11494ec2  foilbird-boot-efi_257.13-1~deb13u1+foil1_amd64.deb

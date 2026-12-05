@@ -9,6 +9,24 @@ bad=$(find "$BUILDROOT/usr/lib/systemd" "$BUILDROOT/etc/systemd" -type f \( -nam
   | xargs -r grep -l -E '^[[:space:]]*(RequiresMountsFor=.*(^|[[:space:]=])/boot([[:space:]/]|$)|(Requires|Requisite|BindsTo|PartOf)=.*(^|[[:space:]=])boot\.mount([[:space:]]|$))' 2>/dev/null || true)
 [ -z "$bad" ] || { echo "ERROR: units requiring the ESP mount (/boot in RequiresMountsFor= or Requires=boot.mount): $bad" >&2; exit 1; }
 echo "ESP: no unit requires boot.mount"
+# foilbird-boot-efi diverted the stub and systemd-boot of systemd-boot-efi to <path>.distrib (its preinst): the image
+# carries ours only. Exactly the two diverted files, removed here; our package must be installed.
+efi="$BUILDROOT/usr/lib/systemd/boot/efi"
+[ -f "$BUILDROOT/usr/lib/foilbird/dpkg/status" ] || { echo "ERROR: $BUILDROOT/usr/lib/foilbird/dpkg/status missing (the dpkg stash of the post-installation script did not run?)" >&2; exit 1; }
+grep -q '^Package: foilbird-boot-efi$' "$BUILDROOT/usr/lib/foilbird/dpkg/status" || { echo "ERROR: foilbird-boot-efi not installed" >&2; exit 1; }
+n=$(find "$efi" -maxdepth 1 -name '*.distrib' | wc -l)
+[ "$n" = 2 ] && [ -f "$efi/linuxx64.efi.stub.distrib" ] && [ -f "$efi/systemd-bootx64.efi.distrib" ] \
+  || { echo "ERROR: $efi: want linuxx64.efi.stub.distrib and systemd-bootx64.efi.distrib, found $n *.distrib" >&2; exit 1; }
+rm -f -- "$efi/linuxx64.efi.stub.distrib" "$efi/systemd-bootx64.efi.distrib"
+[ -z "$(find "$efi" -maxdepth 1 -name '*.distrib')" ] || { echo "ERROR: *.distrib left in $efi" >&2; exit 1; }
+echo "boot EFI: removed $n .distrib (foilbird-boot-efi installed)"
+# the patched package is built for exactly one Debian systemd (patches/systemd/BASE): the systemd of this image must be
+# that version (a new snapshot with another systemd needs the patch brought to it first, never Debian's files silently)
+ver() { awk -v p="$1" -v RS= '$0 ~ "(^|\n)Package: " p "\n" { if (match($0, /\nVersion: [^\n]*/)) print substr($0, RSTART + 10, RLENGTH - 10) }' "$BUILDROOT/usr/lib/foilbird/dpkg/status"; }
+fv=$(ver foilbird-boot-efi); sv=$(ver systemd); bv=$(ver systemd-boot-efi)
+[ -n "$sv" ] && [ "${fv%+foil*}" = "$sv" ] && [ "$bv" = "$sv" ] \
+  || { echo "ERROR: foilbird-boot-efi $fv is not built for this image's systemd $sv / systemd-boot-efi $bv: bring patches/systemd to it" >&2; exit 1; }
+echo "boot EFI: foilbird-boot-efi $fv = systemd $sv"
 dst="$BUILDROOT/usr/lib/foilbird/dpkg/status"
 [ -f "$dst" ] || { echo "ERROR: $dst missing (mkosi.postinst did not run?)" >&2; exit 1; }
 # drop stanzas of packages removed by RemovePackages= (their files are gone, a phantom entry would give false CVE hits)
@@ -134,16 +152,25 @@ fi
 case "${FOILBIRD_PCR_EPOCH:-}" in ''|*[!0-9]*) echo "ERROR: FOILBIRD_PCR_EPOCH not set or not a number" >&2; exit 1;; esac
 case "${FOILBIRD_MIN_VERSION:-}" in ''|*[!0-9]*) echo "ERROR: FOILBIRD_MIN_VERSION not set or not a number" >&2; exit 1;; esac
 # The floor must not reach below the epoch. Epochs and their first releases come from release-epochs (or, for
-# lab builds only, FOILBIRD_RELEASE_EPOCHS="<epoch>:<first>,..."; commas, since mkosi splits Environment= values at spaces). Needed: epoch listed, first <= version < first of the next
+# lab builds only, FOILBIRD_RELEASE_EPOCHS="<epoch>:<first>[:prev],..."; commas, since mkosi splits Environment= values at spaces). Needed: epoch listed, first <= version < first of the next
 # epoch, first <= FOILBIRD_MIN_VERSION <= version. Versions compare as in the agent and foil-var-epoch (version sort).
+# The optional third column is the word prev (the first release of that epoch is a transition release, signed by the key
+# of the epoch before it too; tools/uki-epoch-gate.py checks the keys), only on a row whose epoch follows the row before
+# it by one; anything else in it, or a fourth column, stops the build. The same rules are in uki-epoch-gate.py
+# read_epochs; tests/ci/uki-phase-gate-selftest.py runs this block (between the epoch-table markers) and that function
+# on the same tables.
+# >>> epoch-table
 v="${IMAGE_VERSION:-}"; [ -n "$v" ] || { echo "ERROR: IMAGE_VERSION not set" >&2; exit 1; }
 if [ -n "${FOILBIRD_RELEASE_EPOCHS:-}" ]; then tab=$(printf '%s\n' $(echo "$FOILBIRD_RELEASE_EPOCHS" | tr ',' ' ') | tr ':' ' '); src="FOILBIRD_RELEASE_EPOCHS"
 else tab=$(grep -vE '^[[:space:]]*(#|$)' "$SRCDIR/release-epochs"); src="release-epochs"; fi
 vle() { [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" = "$1" ]; }   # $1 <= $2
 first=; next=; pe=; pf=
-while read -r e f; do
+while read -r e f p x; do
   case "$e" in ''|*[!0-9]*) echo "ERROR: $src: bad epoch '$e'" >&2; exit 1;; esac
   [ -n "$f" ] || { echo "ERROR: $src: epoch $e without a first release" >&2; exit 1; }
+  [ -z "$x" ] || { echo "ERROR: $src: epoch $e: more than three columns" >&2; exit 1; }
+  case "$p" in '') ;; prev) [ -n "$pe" ] && [ "$e" = "$((pe + 1))" ] || { echo "ERROR: $src: epoch $e: prev needs the row of epoch $((e - 1)) right before it" >&2; exit 1; } ;;
+    *) echo "ERROR: $src: epoch $e: the third column is the word prev or nothing, not '$p'" >&2; exit 1 ;; esac
   if [ -n "$pe" ]; then [ "$e" -gt "$pe" ] && vle "$pf" "$f" && [ "$pf" != "$f" ] || { echo "ERROR: $src: epochs and first releases must both increase ($pe $pf, $e $f)" >&2; exit 1; }; fi
   [ -n "$first" ] && [ -z "$next" ] && next=$f
   [ "$e" = "$FOILBIRD_PCR_EPOCH" ] && first=$f
@@ -157,6 +184,7 @@ vle "$first" "$v" || { echo "ERROR: release $v is older than the first release $
 vle "$first" "$FOILBIRD_MIN_VERSION" || { echo "ERROR: FOILBIRD_MIN_VERSION $FOILBIRD_MIN_VERSION is below the first release $first of epoch $FOILBIRD_PCR_EPOCH: a node raised to it would accept releases that cannot open /var" >&2; exit 1; }
 vle "$FOILBIRD_MIN_VERSION" "$v" || { echo "ERROR: FOILBIRD_MIN_VERSION $FOILBIRD_MIN_VERSION is above the release $v itself" >&2; exit 1; }
 echo "epoch check ($src): release $v, epoch $FOILBIRD_PCR_EPOCH from $first${next:+ to before $next}, min $FOILBIRD_MIN_VERSION: ok"
+# <<< epoch-table
 # Product identity: ID=foilbird, ID_LIKE=debian, NAME and PRETTY_NAME "Foilbird OS". Debian's version fields
 # (VERSION_ID, VERSION, VERSION_CODENAME, DEBIAN_VERSION_FULL) stay: they name the base release, which scanners read
 # through ID_LIKE (Grype) and /etc/debian_version (Trivy), T13. Debian's URLs go (not Debian's support); IMAGE_* and
@@ -178,9 +206,32 @@ foilbird_os_release() {
   echo "os-release: $(grep -E '^(ID|ID_LIKE|NAME|VERSION_ID|IMAGE_ID|IMAGE_VERSION)=' "$o" | paste -sd' ')"
 }
 foilbird_os_release "$BUILDROOT"
-o="$BUILDROOT/usr/lib/os-release"; sed -i '/^FOILBIRD_PCR_EPOCH=/d; /^FOILBIRD_MIN_VERSION=/d' "$o"
+o="$BUILDROOT/usr/lib/os-release"; sed -i '/^FOILBIRD_PCR_EPOCH=/d; /^FOILBIRD_MIN_VERSION=/d; /^FOILBIRD_RAISE_ON_COMMIT=/d' "$o"
 printf 'FOILBIRD_PCR_EPOCH=%s\nFOILBIRD_MIN_VERSION=%s\n' "$FOILBIRD_PCR_EPOCH" "$FOILBIRD_MIN_VERSION" >> "$o"
-echo "os-release: FOILBIRD_PCR_EPOCH=$FOILBIRD_PCR_EPOCH FOILBIRD_MIN_VERSION=$FOILBIRD_MIN_VERSION"
+# Every release of an epoch >= 2 raises the floor itself after its commit (foil-var-raise-on-commit.service,
+# docs/disk-encryption.md): FOILBIRD_RAISE_ON_COMMIT=1 in os-release (and so in the UKI .osrel, which the build's UKI gate
+# checks). Epoch 1 releases have no older epoch to wipe; the controller raises them (RaiseMinVersion). Not a build input:
+# derived from the epoch, so a release of a new epoch cannot be built without it.
+raise=0; [ "$FOILBIRD_PCR_EPOCH" -ge 2 ] && raise=1
+u="$BUILDROOT/usr/lib/systemd/system/foil-var-raise-on-commit.service"
+w="$BUILDROOT/usr/lib/systemd/system/multi-user.target.wants/foil-var-raise-on-commit.service"
+[ -f "$u" ] && [ ! -L "$u" ] || { echo "ERROR: $u missing" >&2; exit 1; }
+[ "$(readlink "$w" 2>/dev/null)" = ../foil-var-raise-on-commit.service ] || { echo "ERROR: foil-var-raise-on-commit.service is not enabled in multi-user.target" >&2; exit 1; }
+grep -qx 'ConditionOSRelease=FOILBIRD_RAISE_ON_COMMIT=1' "$u" && grep -qx 'ConditionPathExists=/var/lib/foilbird/committed/%A' "$u" \
+  && grep -qx 'ExecStart=/usr/bin/systemctl start foil-var-epoch@raise-%A.service' "$u" \
+  || { echo "ERROR: $u: condition on the commit marker or the raise call changed" >&2; exit 1; }
+[ "$raise" = 1 ] && printf 'FOILBIRD_RAISE_ON_COMMIT=1\n' >> "$o"
+# The commit of a dbx update after the reboot onto it (foil-var-dbx-commit.service, docs/disk-encryption.md): every
+# release, any epoch; without it the journal of a dbx update stays open on a raised or epoch 1 release and the node
+# cannot stage its next release.
+u="$BUILDROOT/usr/lib/systemd/system/foil-var-dbx-commit.service"
+w="$BUILDROOT/usr/lib/systemd/system/multi-user.target.wants/foil-var-dbx-commit.service"
+[ -f "$u" ] && [ ! -L "$u" ] || { echo "ERROR: $u missing" >&2; exit 1; }
+[ "$(readlink "$w" 2>/dev/null)" = ../foil-var-dbx-commit.service ] || { echo "ERROR: foil-var-dbx-commit.service is not enabled in multi-user.target" >&2; exit 1; }
+grep -qx 'ConditionPathExists=/var/lib/foilbird/committed/%A' "$u" && grep -qx 'ConditionPathExists=/var/lib/foilbird/dbx-intent' "$u" \
+  && grep -qx 'ExecStart=/usr/bin/systemctl start foil-var-epoch@dbxcommit-%A.service' "$u" \
+  || { echo "ERROR: $u: condition on the commit marker or the journal, or the dbxcommit call changed" >&2; exit 1; }
+echo "os-release: FOILBIRD_PCR_EPOCH=$FOILBIRD_PCR_EPOCH FOILBIRD_MIN_VERSION=$FOILBIRD_MIN_VERSION FOILBIRD_RAISE_ON_COMMIT=$raise"
 # SBOM (CycloneDX) and third-party notices from the image root itself, into the image (/usr/share/foilbird/) and next
 # to it in the output directory. Last step of the last finalize script: mkosi runs a profile's mkosi.finalize before this
 # one, and only here the dpkg status is final (stanzas of RemovePackages= dropped above) and os-release has the epochs.

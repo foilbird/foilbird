@@ -4,6 +4,8 @@ Description=Node agent API (foilbird)
 Documentation=https://github.com/foilbird/foilbird/tree/main/api
 After=foil-config.service network.target dbus.socket
 Wants=foil-config.service
+# without /var the agent runs as foil-agent-novar.service (diagnostics only); skipped here, not failed
+ConditionPathIsMountPoint=/var
 # Never give up restarting (the API is the only way to the node): no start rate limit. [Unit] only; in [Service]
 # systemd ignores it with a warning.
 StartLimitIntervalSec=0
@@ -14,9 +16,9 @@ StandardOutput=journal+console
 StandardError=journal+console
 Type=exec
 ExecStart=/usr/bin/foil-agent serve --listen [::]:7443
-# TLS material: systemd credentials; /boot/loader/foilbird only in a lab build
-# (feature esp-bridge-tls); node certificate from registration later.
-ImportCredential=agent.tls-*
+# TLS material: /var/lib/foilbird/tls, kept there by the boot that created /var from the first-boot bridge;
+# /boot/loader/foilbird only in a lab build (feature esp-bridge-tls); node certificate from registration
+# later. No systemd credentials: the image never imports them.
 Restart=always
 # a panic aborts the agent (panic = "abort"): restart after 2 s, the delay grows over 5 restarts up to 60 s (systemd >= 254)
 RestartSec=2

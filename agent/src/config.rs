@@ -1168,11 +1168,11 @@ pub struct Persisted {
 const CONFIG_PB: &str = "config.pb";
 const GENERATION: &str = "generation";
 
-fn tmp_of(path: &Path) -> PathBuf {
+pub(crate) fn tmp_of(path: &Path) -> PathBuf {
     path.with_file_name(format!(".{}.tmp", path.file_name().unwrap().to_string_lossy()))
 }
 
-fn write_synced(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
+pub(crate) fn write_synced(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
     let _ = fs::remove_file(path);
     let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(path)?;
     f.write_all(data)?;
@@ -1180,7 +1180,7 @@ fn write_synced(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
 
-fn sync_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
     fs::File::open(dir)?.sync_all()
 }
 
@@ -1221,6 +1221,12 @@ fn crash_point(paths: &Paths, point: &str, generation: u64) {
 }
 #[cfg(not(feature = "lab-crash-points"))]
 fn crash_point(_: &Paths, _: &str, _: u64) {}
+
+/// A named crash point outside the config save (the first-boot bridge: `bridge-after-tls`, `bridge-after-marker`); no
+/// generation, so only a spec without one (`<point>:kill`, `<point>:hang`) or with `:0` stops there.
+pub fn lab_crash(paths: &Paths, point: &str) {
+    crash_point(paths, point, 0)
+}
 
 pub const LAB_CRASH_POINTS: bool = cfg!(feature = "lab-crash-points");
 
@@ -1417,30 +1423,67 @@ fn read_cred(dir: &Path, name: &str) -> Result<Option<String>, String> {
 
 /// Read and validate the bridge credentials. Ok(None) = no bridge present.
 pub fn read_bridge(dir: &Path) -> Result<Option<Bridge>, String> {
-    let Some(hostname) = read_cred(dir, NODE_HOSTNAME)? else { return Ok(None) };
+    parse_bridge(|n| read_cred(dir, n))
+}
+
+/// Validate bridge files already read into memory (the first-boot bridge: the bytes checked are the bytes kept on /var
+/// and hashed into the marker, never a second read of the ESP).
+pub fn parse_bridge_files(files: &[(&str, Vec<u8>)]) -> Result<Option<Bridge>, String> {
+    parse_bridge(|n| match files.iter().find(|(f, _)| *f == n) {
+        None => Ok(None),
+        Some((_, b)) if b.len() as u64 > MAX_BRIDGE_FILE => Err(format!("{n}: larger than {MAX_BRIDGE_FILE} bytes")),
+        Some((_, b)) => String::from_utf8(b.clone()).map(Some).map_err(|_| format!("{n}: not UTF-8")),
+    })
+}
+
+/// Largest TLS file of the bridge (agent.tls-ca may hold a chain, as update_channel.ca_pem).
+pub const MAX_BRIDGE_TLS_FILE: u64 = MAX_CA_PEM as u64;
+
+/// The agent's TLS material of the bridge: the certificate (chain) and its key make a server identity (rustls checks
+/// that the key belongs to the certificate), the client CA is 1..16 certificates. Nothing is written.
+pub fn check_tls(cert: &[u8], key: &[u8], ca: &[u8]) -> Result<(), String> {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    let certs: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_slice_iter(cert).collect::<Result<_, _>>().map_err(|e| format!("agent.tls-cert: PEM: {e}"))?;
+    if certs.is_empty() {
+        return Err("agent.tls-cert: no certificate".into());
+    }
+    let key = PrivateKeyDer::from_pem_slice(key).map_err(|e| format!("agent.tls-key: PEM: {e}"))?;
+    rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("tls: {e}"))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| format!("agent.tls-cert/agent.tls-key: {e}"))?;
+    let ca = std::str::from_utf8(ca).map_err(|_| "agent.tls-ca: not UTF-8".to_string())?;
+    parse_ca_pem(ca).map(|_| ()).map_err(|e| format!("agent.tls-ca: {e}"))
+}
+
+fn parse_bridge(get: impl Fn(&str) -> Result<Option<String>, String>) -> Result<Option<Bridge>, String> {
+    let Some(hostname) = get(NODE_HOSTNAME)? else { return Ok(None) };
     let hostname = hostname.trim().to_string();
     if !valid_hostname(&hostname) {
         return Err(format!("{NODE_HOSTNAME}: invalid host name"));
     }
     let mut files = vec![(NODE_HOSTNAME, format!("{hostname}\n"), false)];
-    if let Some(n) = read_cred(dir, NODE_NETWORK)? {
+    if let Some(n) = get(NODE_NETWORK)? {
         validate_networkd(&n).map_err(|e| format!("{NODE_NETWORK}: {e}"))?;
         files.push((NODE_NETWORK, n, false));
     }
-    if let Some(j) = read_cred(dir, K8S_JOIN)? {
+    if let Some(j) = get(K8S_JOIN)? {
         if !j.lines().any(|l| l.trim() == "kind: JoinConfiguration") {
             return Err(format!("{K8S_JOIN}: not a kubeadm JoinConfiguration"));
         }
         files.push((K8S_JOIN, j, true));
     }
-    if let Some(l) = read_cred(dir, K8S_LABELS)? {
+    if let Some(l) = get(K8S_LABELS)? {
         let l = l.trim().to_string();
         if !validate_labels_str(&l) {
             return Err(format!("{K8S_LABELS}: invalid"));
         }
         files.push((K8S_LABELS, l + "\n", false));
     }
-    if let Some(t) = read_cred(dir, K8S_TAINTS)? {
+    if let Some(t) = get(K8S_TAINTS)? {
         let t = t.trim().to_string();
         if !validate_taints_str(&t) {
             return Err(format!("{K8S_TAINTS}: invalid"));

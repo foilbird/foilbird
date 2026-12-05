@@ -1,0 +1,19 @@
+# docs/disk-encryption.md: the commit of a dbx update after the reboot onto it, when raise does not run (a release
+# already raised, or one of epoch 1, which never raises on its own). Once the release is committed and a dbx update is
+# open, foil-var-epoch@dbxcommit-<v> keeps T' (the token of the new PCR 7, which opened /var in this boot's early phase),
+# wipes T and closes the journal; no floor write, no wipe of other epochs. On a release not raised yet,
+# foil-var-raise-on-commit.service runs first and its raise closes the journal itself, so the condition below is false
+# by then. A refused run (PCR 7 is not the predicted one, T' did not open /var) wipes nothing; the journal stays and the
+# next boot of the release tries again.
+[Unit]
+Description=Commit a dbx update after the reboot onto it
+After=foil-boot-committed.service foil-var-epoch@sync-booted.service foil-var-raise-on-commit.service
+RequiresMountsFor=/var
+ConditionPathExists=/var/lib/foilbird/committed/%A
+ConditionPathExists=/var/lib/foilbird/dbx-intent
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl start foil-var-epoch@dbxcommit-%A.service
+StandardOutput=journal+console
+StandardError=journal+console

@@ -1,0 +1,12 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# foilbird-boot-efi: on removal, give the two paths back to Debian's systemd-boot-efi (its files return from .distrib).
+set -e
+case "$1" in
+  remove|abort-install|disappear)
+    for f in linuxx64.efi.stub systemd-bootx64.efi; do
+      dpkg-divert --package foilbird-boot-efi --remove --rename \
+        --divert "/usr/lib/systemd/boot/efi/$f.distrib" "/usr/lib/systemd/boot/efi/$f"
+    done ;;
+esac
+exit 0

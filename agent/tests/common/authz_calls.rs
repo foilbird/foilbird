@@ -7,6 +7,7 @@
 //! allowed or denied (a dead connection must not make a matrix pass). The
 //! refused arguments keep an allowed DESTRUCTIVE call from doing anything:
 //! Reboot/Rollback/RaiseMinVersion with a version that is not staged/booted,
+//! PostSecureBootUpdate with a payload name that is no sha256 (INVALID_ARGUMENT),
 //! ApplyConfig/ValidateConfig without a config, StageUpdate with an invalid
 //! version, the journal RPCs and CollectDiagnostics with boot = 1 (invalid).
 //! Shared by tests/authz.rs and examples/authz_probe.rs.
@@ -76,6 +77,18 @@ where
         ("ReadKernelLog", code(c.read_kernel_log(pb::ReadKernelLogRequest { boot: 1, limit: 1, ..Default::default() }).await)),
         ("CollectDiagnostics", code(c.collect_diagnostics(pb::CollectDiagnosticsRequest { boot: 1, max_entries: 1 }).await)),
         ("RaiseMinVersion", code(c.raise_min_version(pb::RaiseMinVersionRequest { expect_booted: v() }).await)),
+        (
+            "PostSecureBootUpdate",
+            code(
+                c.post_secure_boot_update(pb::PostSecureBootUpdateRequest {
+                    expect_booted: v(),
+                    variable: pb::SecureBootVariable::Dbx as i32,
+                    payload_sha256: "not-a-sha256".into(),
+                    reason: "authz probe".into(),
+                })
+                .await,
+            ),
+        ),
         ("Reboot", code(c.reboot(pb::RebootRequest { reason: "authz probe".into(), expect_staged: v() }).await)),
         ("Rollback", code(c.rollback(pb::RollbackRequest { expect_booted: v(), reason: "authz probe".into() }).await)),
     ]

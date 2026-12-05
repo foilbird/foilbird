@@ -52,6 +52,26 @@ health_summary() {
        END { printf "overall=%s fail=%d warn=%d pending=%d other=%d nontp=%d npend=%d", o, f+0, w+0, p+0, x+0, t+0, q+0 }' "$1"
 }
 
+# health_selfenroll <file>: "selfenroll=<status>:<word>" of the var-selfenroll check of `foilctl reader health` (the
+# detail is only in the health file otherwise). <word>: present or added for "token of epoch <n> present|added (token
+# <k>)", else the class before the first ": " of the detail (no-var, not-luks, n/a, no-record, refused:<reason>, ...),
+# else other; characters outside [A-Za-z0-9:/._-] become _. No such check: selfenroll=none; more than one:
+# selfenroll=dup. Printed only: the verdict of boot_check stays health_verdict's.
+health_selfenroll() {
+  awk '/^            name:/ { nm=$2; gsub(/[",]/, "", nm) }
+       /^            status:/ { st=$2; sub(/,$/, "", st) }
+       /^            detail:/ { if (nm == "var-selfenroll") {
+                                  n++; s=st; dt=$0; sub(/^ *detail: "/, "", dt); sub(/",$/, "", dt)
+                                  if (dt ~ /^token of epoch [0-9]+ present$/) w="present"
+                                  else if (dt ~ /^token of epoch [0-9]+ added \(token [0-9]+\)$/) w="added"
+                                  else if (index(dt, ": ") > 1) w=substr(dt, 1, index(dt, ": ") - 1)
+                                  else w="other"
+                                  gsub(/[^A-Za-z0-9:\/._-]/, "_", w) }
+                                nm=""; st="" }
+       END { if (n == 0) print "selfenroll=none"; else if (n > 1) print "selfenroll=dup"
+             else printf "selfenroll=%s:%s\n", s, w }' "$1"
+}
+
 # Failed starts of the boot that ended are counted from the service manager's entries only, selected by fields journald
 # sets itself (a client cannot forge them), not by the text of a line: the agent's rollback record quotes the failed
 # starts of the broken release ("WARN rolled back from=\"3\" to=\"1\" reason=\"3: ... Failed to start foil-config.service ...\""),
@@ -62,11 +82,12 @@ health_summary() {
 #                "[N]: " is ambiguous and counts when it matches (fail-closed: a forged line can add a FAIL, never hide one).
 # _TRANSPORT is not in the agent's JournalEntry (api: unit, identifier, pid, message), so it is not checked.
 FAILED_START_RE='Failed to start|Dependency failed|: Failed with result|entered failed state'
-# prev_failed_starts <prev1 file>: failed starts of PID 1 (see above)
-prev_failed_starts() {
-  awk -v re="$FAILED_START_RE" '$0 ~ re { n = gsub(/\[[0-9]+\]: /, "&"); if (n != 1 || index($0, "[1]: ")) c++ }
-       END { print c+0 }' "$1"
+# prev_failed <prev1 file> count|lines: failed starts of PID 1 (see above): their number, or the lines themselves
+prev_failed() {
+  awk -v re="$FAILED_START_RE" -v m="$2" '$0 ~ re { n = gsub(/\[[0-9]+\]: /, "&"); if (n != 1 || index($0, "[1]: ")) { c++; if (m == "lines" && c <= 3) print substr($0, 1, 240) } }
+       END { if (m != "lines") print c+0 }' "$1"
 }
+prev_failed_starts() { prev_failed "$1" count; }
 # prev_excluded <full prev journal> <prev1 file>: lines of the full journal that match the failed-start patterns but are
 # not counted (not PID 1: e.g. the agent's rollback record); reported as prevx=
 prev_excluded() {
@@ -125,7 +146,7 @@ boot_check() {
       # "-- N entries, ..." is in the same file (ctl merges stderr); no summary = the count is unknown, FAIL too
       local p1n; p1n=$(sed -n 's/^-- \([0-9]*\) entries.*/\1/p' "$o.prev1.txt" | tail -1)
       case $p1n in ''|2000) bad="$bad prev_pid1_journal_cut(${p1n:-no summary})" ;; esac
-      [ "$prev" = failed ] || [ "$pf" = 0 ] || bad="$bad prev_boot_failed=$pf"
+      [ "$prev" = failed ] || [ "$pf" = 0 ] || bad="$bad prev_boot_failed=$pf [$(prev_failed "$o.prev1.txt" lines | paste -sd'~' -)]"
     fi
   fi
   local noise; noise=$(cat "$o.err.txt" "$o.prev.txt" | grep -a -c -E "60-tpm-udev.rules.*Unknown (user|group) 'tss'|drm_vram_helper\.ko" || true)
@@ -140,6 +161,7 @@ boot_check() {
   local uh; uh=$(grep -a -o 'usrhash=[0-9a-f]*' "$o.dmesg.txt" | head -1 | cut -d= -f2)
   [ -z "$want_uh" ] || [ "$uh" = "$want_uh" ] || bad="$bad usrhash=${uh:0:12}/expected=${want_uh:0:12}"
   local st; st=$(grep -o 'Startup finished in .*= \([0-9.]*min \)\?[0-9.]*s' "$o.startup.txt" | tail -1)
-  local det="v=${gv:-?} sb=$want_sb usrhash=${uh:0:16} failed=$nf prev=$pf prevx=$px noise=$noise tsync=${tw}s $hs$allowed $conf ${ent:-?} startup=[${st:-?}]"
+  local se; se=$(health_selfenroll "$o.health.txt")
+  local det="v=${gv:-?} sb=$want_sb usrhash=${uh:0:16} failed=$nf prev=$pf prevx=$px noise=$noise tsync=${tw}s $hs$allowed $se $conf ${ent:-?} startup=[${st:-?}]"
   if [ -z "$bad" ]; then res "$n" "boot:$lb" PASS "$det"; else res "$n" "boot:$lb" FAIL "$det |$bad"; fi
 }

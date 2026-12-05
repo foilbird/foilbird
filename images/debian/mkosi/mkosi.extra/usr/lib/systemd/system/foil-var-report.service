@@ -1,0 +1,28 @@
+# /var was not opened (a plain var partition refused, no TPM2 token opened it, no TPM, other): write why into
+# /run/foilbird/var-unlock (root only, read by GetHealth over mTLS) and print one line on the console,
+# "foilbird: /var not opened, code N: state=<absent|unknown|unbound> reason=<token>; diagnostics API :7443 (mTLS)", or
+# "...; security: no diagnostics API (untrusted boot inputs: <source>)" when PCR 12 is not known to be empty, or
+# "...; no diagnostics API (no TLS material without /var)" when nothing denies it but there is no TLS for it (a product
+# node always: the bridge's TLS lives on /var) - the same decision as foil-agent-novar's ExecCondition. No detail. The units that open or refuse /var log to the journal only. docs/disk-encryption.md,
+# "When no token opens /var". Runs only when /var is not mounted. No shell (profiles may have none).
+[Unit]
+Description=Report why /var was not opened (foilbird)
+DefaultDependencies=no
+# The diagnostics API comes with the report: its job is queued here, when /var is known not to open, not only by
+# multi-user.target, whose job fails with basic.target (RequiresMountsFor=/var) when /var does not open
+Wants=foil-agent-novar.service
+After=var.mount foil-var-unlock.service foil-var-plain-refused.service
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+ConditionPathIsMountPoint=!/var
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/foil-agent var-report
+StandardOutput=journal+console
+StandardError=journal
+UMask=0022
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateNetwork=yes

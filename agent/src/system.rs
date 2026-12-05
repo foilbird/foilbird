@@ -3,7 +3,10 @@
 //! health checks. No command execution; only /proc, /sys, /boot (read) and
 //! D-Bus property reads.
 
-use crate::pb::{BootConfirmation, BootState, CheckStatus, HealthCheck, Profile, UnitStatus, VarProtection};
+use crate::pb::{
+    BootConfirmation, BootState, CheckStatus, HealthCheck, Profile, RecordState, UnitStatus, VarBindRecord, VarProtection, VarProtectionRecords,
+    VarRuntimeRecord,
+};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -233,10 +236,18 @@ fn check(name: &str, status: CheckStatus, detail: impl Into<String>) -> HealthCh
     HealthCheck { name: name.into(), status: status as i32, detail: d }
 }
 
+/// /var is a mount point on this node (/proc/self/mountinfo).
+pub fn var_mounted() -> bool {
+    mountinfo().iter().any(|m| m.1 == "/var")
+}
+
 fn mountinfo() -> Vec<(String, String, String)> {
+    mountinfo_from(&read_trim("/proc/self/mountinfo"))
+}
+
+fn mountinfo_from(text: &str) -> Vec<(String, String, String)> {
     // (major:minor, mount point, source)
-    read_trim("/proc/self/mountinfo")
-        .lines()
+    text.lines()
         .filter_map(|l| {
             let f: Vec<&str> = l.split(' ').collect();
             let sep = f.iter().position(|x| *x == "-")?;
@@ -283,6 +294,508 @@ pub fn var_protection() -> VarProtection {
 /// with that unit): key=value lines, `schema=1` first, lists of numbers comma-separated ascending, empty = none. Rewritten
 /// atomically by every run (sync-booted at boot, enroll, raise); absent = /var not LUKS2 or the unit did not run.
 pub const VAR_SLOTS_REPORT: &str = "/run/foilbird/var-epoch/slots";
+/// Why /var was not opened, written by `foil-agent var-report` (foil-var-report.service, before sysinit, only when /var
+/// is not mounted) and read by GetHealth (var-mounted). Root only (0600): the detail goes to GetHealth over mTLS; the
+/// console gets the class and the code only ("/var not opened, code N").
+pub const VAR_UNLOCK_REPORT: &str = "/run/foilbird/var-unlock";
+
+/// The verdict of foil-var-bind (create at first boot, unlock at every boot) under `root`: /run/foilbird/var-bind, root
+/// only, `key=value` lines. Only a file of this boot counts (its boot_id equals /proc/sys/kernel/random/boot_id).
+pub const VAR_BIND_REPORT: &str = "run/foilbird/var-bind";
+
+/// (binding, reason, detail) of this boot's var-bind file under `root`; None when absent, unreadable or of another boot.
+/// Bytes that are not UTF-8 are replaced, not a reason to ignore the verdict (an unreadable reason is still a refusal).
+pub fn read_var_bind(root: &Path) -> Option<(String, String, String)> {
+    let t = String::from_utf8_lossy(&fs::read(root.join(VAR_BIND_REPORT)).ok()?).into_owned();
+    let bid = fs::read_to_string(root.join("proc/sys/kernel/random/boot_id")).ok()?;
+    let get = |k: &str| t.lines().find_map(|l| l.strip_prefix(k)).map(str::to_string);
+    if get("boot_id=")?.trim() != bid.trim() {
+        return None;
+    }
+    Some((get("binding=").unwrap_or_default(), get("reason=").unwrap_or_default(), get("detail=").unwrap_or_default()))
+}
+
+/// The cause of an unopened /var from the device links and the var-bind verdict under `root` ("/" on the node):
+/// (code, class, detail). 1 a plain var partition refused by a product image, 2 no TPM2 token opened the LUKS2 /var,
+/// 3 no TPM device (or no sha256 PCR bank), 4 the volume is not the one bound in this node's TPM (or there is a binding
+/// and no /var: installed before), 0 anything else. A foil-var-bind refusal (binding=unbound) is 3 for its reasons
+/// no-tpm and no-sha256-bank and 4 for every other reason (sb-off, sb-unknown, sb-log, pcr12, pcr-sig, pcr-key,
+/// handle-in-use, tpm-nv, content, ...),
+/// an empty or unknown one included: never 0. Code 2 stays the systemd LUKS2 token's; the set of codes does not grow,
+/// the reason is told apart by the detail, which starts with "<reason>: " and ends with " (foil-var-bind)".
+pub fn var_unlock_cause(root: &Path) -> (u32, &'static str, String) {
+    let e = |p: &str| root.join(p).exists();
+    let tpm = e("dev/tpmrm0") || e("dev/tpm0");
+    let luks = e("dev/disk/foilbird/var-luks");
+    let bind = read_var_bind(root);
+    let unbound = bind.as_ref().filter(|(b, _, _)| b == "unbound");
+    if e("dev/disk/foilbird/var-plain-refused") {
+        (1, "plain-refused", "the var partition holds a plain ext4 file system; this image accepts only the TPM-bound LUKS2 /var (foil-var-plain-refused.service)".into())
+    } else if luks && e("dev/mapper/var") {
+        (0, "other", "the LUKS2 /var is open but not mounted (var.mount)".into())
+    } else if (luks || unbound.is_some()) && !tpm {
+        (3, "no-tpm", "the var partition is LUKS2 and the node has no TPM device (foil-var-unlock.service)".into())
+    } else if let Some((_, reason, detail)) = unbound {
+        let (code, class) = bind_reason_code(reason);
+        (code, class, format!("{reason}: {detail} (foil-var-bind)"))
+    } else if luks {
+        (2, "no-token", "the var partition is LUKS2 and no TPM2 token opened it (foil-var-unlock.service)".into())
+    } else {
+        (0, "other", format!("no var partition link (var-luks, var-plain-refused); TPM device {}", if tpm { "present" } else { "absent" }))
+    }
+}
+
+/// (code, class) of a foil-var-bind refusal by its reason: no-tpm and no-sha256-bank -> 3 no-tpm, any other -> 4.
+pub fn bind_reason_code(reason: &str) -> (u32, &'static str) {
+    if matches!(reason, "no-tpm" | "no-sha256-bank") { (3, "no-tpm") } else { (4, "var-unbound") }
+}
+
+/// The report file: `code=`, `class=`, `detail=` lines.
+pub fn var_unlock_report(code: u32, class: &str, detail: &str) -> String {
+    format!("code={code}\nclass={class}\ndetail={}\n", detail.replace('\n', " "))
+}
+
+/// (code, class, detail) from a report file; None when absent or unreadable.
+pub fn read_var_unlock(path: &Path) -> Option<(u32, String, String)> {
+    let t = fs::read_to_string(path).ok()?;
+    let get = |k: &str| t.lines().find_map(|l| l.strip_prefix(k)).map(str::to_string);
+    Some((get("code=")?.trim().parse().ok()?, get("class=").unwrap_or_default(), get("detail=").unwrap_or_default()))
+}
+
+/// The console line for an unopened /var (foil-var-report, again at the end of boot-check): the code, the state of the
+/// var partition (absent / unknown from foil-var-bind create, else unbound: there, not opened), a reason token, and
+/// whether the diagnostics API comes up (novar_denied: one decision, this one line says it, with every source; "Secure
+/// Boot is off" when one of them is sb-*). No detail (GetHealth over mTLS). The prefix "foilbird: /var not opened, code
+/// N" is the one the harness looks for. `reason` is the root of this boot (create's refusal when create refused, else the
+/// current verdict's); `unlock` the reason of unlock when it refused for another reason than the root (" unlock=<t>").
+/// `tls`: TLS material for the API without /var (novar_tls); none and nothing denied -> the API does not come up either,
+/// for want of TLS (no credentials, the bridge's TLS lives on /var), said by its own tail.
+pub fn var_unlock_console(code: u32, state: &str, reason: &str, unlock: Option<&str>, denied: &[&str], tls: bool) -> String {
+    let unlock = unlock.map(|u| [" unlock=", u].concat()).unwrap_or_default();
+    if denied.is_empty() && tls {
+        return format!("foilbird: /var not opened, code {code}: state={state} reason={reason}{unlock}; diagnostics API :7443 (mTLS)");
+    }
+    if denied.is_empty() {
+        return format!("foilbird: /var not opened, code {code}: state={state} reason={reason}{unlock}; {NO_TLS_TAIL}");
+    }
+    let sb = if denied.iter().any(|d| d.starts_with("sb-")) { "Secure Boot is off, " } else { "" };
+    format!(
+        "foilbird: /var not opened, code {code}: state={state} reason={reason}{unlock}; security: {sb}no diagnostics API (untrusted boot inputs: {})",
+        denied.join(", ")
+    )
+}
+
+/// var_unlock_console for this boot under `root`: state from create's var=; the reason: the root of foil-var-bind's
+/// refusal (create_reason= when create refused this boot, else the reason of the refusal, binding=unbound), else the
+/// class of var_unlock_cause; unlock's own reason next to it when it differs from the root; the API decision of
+/// novar_denied.
+pub fn var_unlock_line(root: &Path, code: u32, class: &str) -> String {
+    var_unlock_line_with(root, code, class, novar_tls(root))
+}
+
+/// var_unlock_line with the TLS fact given (the tests: either value on any build).
+pub fn var_unlock_line_with(root: &Path, code: u32, class: &str, tls: bool) -> String {
+    let state = match var_bind_value(root, "var=").as_deref() {
+        Some("absent") => "absent",
+        Some("unknown") => "unknown",
+        _ => "unbound",
+    };
+    let cur = match read_var_bind(root) {
+        Some((b, r, _)) if b.trim() == "unbound" => Some(console_token(r.trim())),
+        _ => None,
+    };
+    let root_reason = var_bind_value(root, "create_reason=").filter(|r| !r.is_empty()).map(|r| console_token(&r));
+    let (reason, unlock) = match (root_reason, cur) {
+        (Some(r), Some(c)) if r != c => (r, Some(c)),
+        (Some(r), _) => (r, None),
+        (None, Some(c)) => (c, None),
+        (None, None) => (console_token(class), None),
+    };
+    var_unlock_console(code, state, &reason, unlock.as_deref(), &novar_denied(root), tls)
+}
+
+/// The units a boot without a var partition must not wait for: masked in /run for this boot by `foil-agent var-absent`.
+/// Everything that needs /var (basic.target RequiresMountsFor=/var, var-lib-dpkg.mount, the PCR 15 measurements) then
+/// fails at once on the masked var.mount instead of waiting for its devices.
+pub const VAR_ABSENT_MASK: [&str; 3] = ["var.mount", "foil-var-unlock.service", "foil-var-plain-refused.service"];
+/// The devices var.mount and foil-var-unlock wait for (360 s and 480 s, the drop-ins of the image): their pending jobs
+/// are cancelled after the mask. The names as systemd lists them.
+pub const VAR_DEVICES: [&str; 2] = ["dev-disk-by\\x2dpartlabel-var.device", "dev-disk-foilbird-var\\x2dfs.device"];
+
+/// What foil-var-absent.service does this boot, from create's `var=` in this boot's var-bind file (foil-var-bind.c):
+/// absent (create counted no partition labelled var, none comes this boot) -> Mask: stop waiting for the var devices;
+/// unknown (create could not count them) -> Wait: keep waiting as before, one console line with the code and the reason
+/// of the refusal; present, no file, a file of another boot, no or any other `var=` -> Nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VarAbsent {
+    Mask,
+    Wait { code: u32, reason: String },
+    Nothing,
+}
+
+/// `<key>` of this boot's var-bind file under `root` (lossy UTF-8, trimmed); None when absent, of another boot, or no line.
+fn var_bind_value(root: &Path, key: &str) -> Option<String> {
+    let t = String::from_utf8_lossy(&fs::read(root.join(VAR_BIND_REPORT)).ok()?).into_owned();
+    let bid = fs::read_to_string(root.join("proc/sys/kernel/random/boot_id")).ok()?;
+    let get = |k: &str| t.lines().find_map(|l| l.strip_prefix(k)).map(|v| v.trim().to_string());
+    if get("boot_id=")? != bid.trim() {
+        return None;
+    }
+    get(key)
+}
+
+/// The record of foil-var-epoch sync-booted under `root`: the test after the sysinit phase that the TPM no longer opens
+/// /var (`schema=1`, key=value lines, rewritten every boot; docs/disk-encryption.md). Reported by GetHealth.
+pub const VAR_RUNTIME_REPORT: &str = "run/foilbird/var-epoch/runtime";
+/// Longest value of a record field reported by GetHealth (the writers bound theirs lower).
+const RECORD_VALUE_MAX: usize = 256;
+
+/// `v` cut to at most RECORD_VALUE_MAX bytes on a character boundary.
+fn record_value(mut v: String) -> String {
+    if v.len() > RECORD_VALUE_MAX {
+        let mut n = RECORD_VALUE_MAX;
+        while !v.is_char_boundary(n) {
+            n -= 1;
+        }
+        v.truncate(n);
+    }
+    v
+}
+
+/// One record: its state, why it is INVALID ("" in any other state), its fields when PRESENT (else none).
+pub type Record = (RecordState, String, Vec<String>);
+
+/// The record from its bytes (`None`: no file) and this boot's id (`None`: unreadable), its fields `keys` in that order.
+/// Lines are `key=value` (the key up to the first `=`), read as bytes; only the keys read here count (boot_id, schema
+/// when given, `keys`), other lines (a free-text detail=, keys of newer writers) are ignored and not checked.
+/// INVALID, first match: the boot id of the node unreadable or empty ("node boot_id unreadable"), a key read here on
+/// more than one line ("duplicate: <key>"), its value not UTF-8 ("not utf-8: <key>", boot_id and schema first, then
+/// `keys` in order), no or an empty `boot_id=` ("no boot_id"), another `schema=` than `schema` when given ("schema
+/// <found>", "schema none"). Then a record of another boot is OTHER_BOOT and gives no fields (a stale record is no
+/// answer), one of this boot is PRESENT. A key missing from the record is "" (as the writers write "none"); values are
+/// trimmed, at most RECORD_VALUE_MAX bytes.
+pub fn record_fields(text: Option<&[u8]>, boot_id: Option<&str>, schema: Option<&str>, keys: &[&str]) -> Record {
+    let bad = |why: &str| (RecordState::Invalid, record_value(why.to_string()), Vec::new());
+    let Some(text) = text else { return (RecordState::Absent, String::new(), Vec::new()) };
+    let Some(now) = boot_id.map(str::trim).filter(|b| !b.is_empty()) else { return bad("node boot_id unreadable") };
+    let mut read: Vec<&str> = vec!["boot_id"];
+    read.extend(schema.map(|_| "schema"));
+    read.extend(keys.iter().copied().filter(|k| *k != "boot_id" && *k != "schema"));
+    let mut val: Vec<Option<&[u8]>> = vec![None; read.len()];
+    for l in text.split(|&b| b == b'\n') {
+        let Some(eq) = l.iter().position(|&b| b == b'=') else { continue };
+        let Some(i) = read.iter().position(|k| k.as_bytes() == &l[..eq]) else { continue };
+        if val[i].is_some() {
+            return bad(&format!("duplicate: {}", read[i]));
+        }
+        val[i] = Some(&l[eq + 1..]);
+    }
+    let mut got: Vec<Option<String>> = Vec::with_capacity(read.len());
+    for (k, v) in read.iter().zip(&val) {
+        match (*v).map(std::str::from_utf8) {
+            Some(Err(_)) => return bad(&format!("not utf-8: {k}")),
+            Some(Ok(v)) => got.push(Some(v.trim().to_string())),
+            None => got.push(None),
+        }
+    }
+    let get = |k: &str| read.iter().position(|r| *r == k).and_then(|i| got[i].clone());
+    let Some(bid) = get("boot_id").filter(|b| !b.is_empty()) else { return bad("no boot_id") };
+    if let Some(want) = schema {
+        let g = get("schema");
+        if g.as_deref() != Some(want) {
+            return bad(&format!("schema {}", g.filter(|g| !g.is_empty()).as_deref().unwrap_or("none")));
+        }
+    }
+    if bid != now {
+        return (RecordState::OtherBoot, String::new(), Vec::new());
+    }
+    (RecordState::Present, String::new(), keys.iter().map(|k| record_value(get(k).unwrap_or_default())).collect())
+}
+
+/// The record at `rel` under `root` (record_fields): no file is ABSENT; a file that cannot be read (EACCES, EIO, a
+/// directory) is INVALID with "read: <error>".
+pub fn read_record(root: &Path, rel: &str, boot_id: Option<&str>, schema: Option<&str>, keys: &[&str]) -> Record {
+    match fs::read(root.join(rel)) {
+        Ok(t) => record_fields(Some(&t), boot_id, schema, keys),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => record_fields(None, boot_id, schema, keys),
+        Err(e) => (RecordState::Invalid, record_value(format!("read: {e}")), Vec::new()),
+    }
+}
+
+/// GetHealth var_protection: the runtime record of foil-var-epoch and the var-bind record of foil-var-bind under `root`
+/// ("/" on the node), each with its state and, when INVALID, why (read_record).
+pub fn var_protection_records(root: &Path) -> VarProtectionRecords {
+    let now = fs::read_to_string(root.join("proc/sys/kernel/random/boot_id")).ok();
+    let (rs, runtime_error, v) = read_record(
+        root,
+        VAR_RUNTIME_REPORT,
+        now.as_deref(),
+        Some("1"),
+        &["boot_id", "verdict", "reason", "token_id", "token_key_epoch", "token_in_header", "token_ours", "opened_by_this_token", "probe_rc", "probe_err"],
+    );
+    let runtime = (rs == RecordState::Present).then(|| {
+        let mut v = v.into_iter();
+        let mut n = || v.next().unwrap_or_default();
+        VarRuntimeRecord {
+            boot_id: n(),
+            verdict: n(),
+            reason: n(),
+            token_id: n(),
+            token_key_epoch: n(),
+            token_in_header: n(),
+            token_ours: n(),
+            opened_by_this_token: n(),
+            probe_rc: n(),
+            probe_err: n(),
+        }
+    });
+    let (bs, bind_error, v) = read_record(root, VAR_BIND_REPORT, now.as_deref(), None, &["boot_id", "opened_token", "opened_key"]);
+    let bind = (bs == RecordState::Present).then(|| {
+        let mut v = v.into_iter();
+        let mut n = || v.next().unwrap_or_default();
+        VarBindRecord { boot_id: n(), opened_token: n(), opened_key: n() }
+    });
+    VarProtectionRecords { runtime_state: rs as i32, runtime, bind_state: bs as i32, bind, runtime_error, bind_error }
+}
+
+/// A reason as a console token: [a-z0-9-] only, at most 32 bytes; "-" when nothing is left.
+fn console_token(s: &str) -> String {
+    let t: String = s.chars().filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-').take(32).collect();
+    if t.is_empty() { "-".into() } else { t }
+}
+
+pub fn var_absent_action(root: &Path) -> VarAbsent {
+    match var_bind_value(root, "var=").as_deref() {
+        Some("absent") => VarAbsent::Mask,
+        Some("unknown") => {
+            let reason = var_bind_value(root, "reason=").unwrap_or_default();
+            VarAbsent::Wait { code: bind_reason_code(&reason).0, reason: console_token(&reason) }
+        }
+        _ => VarAbsent::Nothing,
+    }
+}
+
+/// The SecureBoot efivar (EFI_GLOBAL_VARIABLE): 4 bytes of attributes, then the value.
+pub const SECUREBOOT_EFIVAR: &str = "sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c";
+
+/// Why the diagnostics API without /var must not start this boot: every untrusted boot input found, in this order
+/// (empty: it may start; the decision is "empty <=> allow", the console line lists them all). Under `root` ("/" on the
+/// node):
+///   sb-off-bind | sb-unknown-bind | sb-log-bind
+///                     foil-var-bind refused this boot because Secure Boot is not on by the PCR 7 event log (var-bind
+///                     binding=unbound, reason=sb-off | sb-unknown | sb-log; or create_reason= the same): with Secure
+///                     Boot off the boot inputs, the TLS credentials of the API among them, are not those of a signed
+///                     boot;
+///   tpm-unknown-bind  foil-var-bind refused before Secure Boot could be judged (reason or create_reason no-tpm, tpm-nv or
+///                     no-sha256-bank: no TPM, a TPM call failed, no SHA-256 bank to replay the PCR 7 log against): Secure
+///                     Boot unknown, the same class as sb-unknown (r10, tc variant B); otherwise the efivar would be the
+///                     only witness and root can write it with Secure Boot off;
+///   sb-off-efivar     the SecureBoot efivar is missing, unreadable or not 1. Only ever adds a refusal:
+///                     with Secure Boot off root can write it, so a 1 here allows nothing by itself;
+///   pcr12-sysfs | pcr12-unreadable
+///                     PCR 12 not empty means something was measured into the boot from outside the UKI (cmdline extra,
+///                     credentials). The kernel lists PCR 12 of every active bank of tpm0 as /sys/class/tpm/tpm0/pcr-<alg>/12
+///                     (no TSS); the stub extends PCR 12 in all active banks, so a zero PCR 12 in any bank witnesses an
+///                     empty one. pcr12-sysfs: a bank's PCR 12 reads not all zero; pcr12-unreadable: tpm0 exists and no
+///                     bank's PCR 12 was read, or a bank has no file 12, or it cannot be read, is not hex or has the wrong
+///                     length for its algorithm (sha1 40, sha256 and sm3_256 64, sha384 96, sha512 128 hex digits; another
+///                     algorithm: any even length) (fail-closed). No tpm0 at all adds nothing here (without a TPM PCR 12
+///                     is not measured);
+///   pcr12-bind        foil-var-bind refused for PCR 12 this boot (var-bind binding=unbound, reason=pcr12; or
+///                     create_reason=pcr12).
+/// The foil-var-bind sources look at both reasons of this boot (var_bind_reasons): the root (create's refusal) and the
+/// current one (unlock's): a create refused for sb-off is denied even when unlock then refused for another reason.
+pub fn novar_denied(root: &Path) -> Vec<&'static str> {
+    let mut why = Vec::new();
+    let rs = var_bind_reasons(root);
+    let has = |set: &[&str]| rs.iter().any(|r| set.contains(&r.as_str()));
+    if has(&["sb-off"]) {
+        why.push("sb-off-bind");
+    }
+    if has(&["sb-unknown"]) {
+        why.push("sb-unknown-bind");
+    }
+    if has(&["sb-log"]) {
+        why.push("sb-log-bind");
+    }
+    if has(&["no-tpm", "tpm-nv", "no-sha256-bank"]) {
+        why.push("tpm-unknown-bind");
+    }
+    if !matches!(fs::read(root.join(SECUREBOOT_EFIVAR)).as_deref(), Ok([_, _, _, _, 1])) {
+        why.push("sb-off-efivar");
+    }
+    if let Some(p) = pcr12_sysfs(root) {
+        why.push(p);
+    }
+    if has(&["pcr12"]) {
+        why.push("pcr12-bind");
+    }
+    why
+}
+
+/// The refusal reasons of foil-var-bind this boot under `root`, trimmed: create_reason= (create refused: the root) first,
+/// then reason= when binding=unbound and it is not the same. Empty: no refusal (or no file of this boot).
+pub fn var_bind_reasons(root: &Path) -> Vec<String> {
+    let mut v = Vec::new();
+    if let Some(c) = var_bind_value(root, "create_reason=").filter(|c| !c.is_empty()) {
+        v.push(c);
+    }
+    if let Some((b, r, _)) = read_var_bind(root) {
+        let r = r.trim().to_string();
+        if b.trim() == "unbound" && !v.contains(&r) {
+            v.push(r);
+        }
+    }
+    v
+}
+
+/// PCR 12 from sysfs for novar_denied: Some("pcr12-sysfs" | "pcr12-unreadable") or None (all banks read zero, or no tpm0).
+fn pcr12_sysfs(root: &Path) -> Option<&'static str> {
+    let tpm = root.join("sys/class/tpm/tpm0");
+    if !tpm.exists() {
+        return None;
+    }
+    let Ok(rd) = fs::read_dir(&tpm) else { return Some("pcr12-unreadable") };
+    let (mut read, mut bad, mut nonzero) = (0, false, false);
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(alg) = name.strip_prefix("pcr-") else { continue };
+        // the kernel lists all 24 PCRs of a bank: a bank without 12 is an anomaly, fail-closed
+        let Ok(v) = fs::read_to_string(e.path().join("12")) else {
+            bad = true;
+            continue;
+        };
+        let v = v.trim();
+        let len_ok = match alg {
+            "sha1" => v.len() == 40,
+            "sha256" | "sm3_256" => v.len() == 64,
+            "sha384" => v.len() == 96,
+            "sha512" => v.len() == 128,
+            _ => !v.is_empty() && v.len() % 2 == 0,
+        };
+        if !len_ok || !v.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bad = true;
+            continue;
+        }
+        read += 1;
+        if v.bytes().any(|b| b != b'0') {
+            nonzero = true;
+        }
+    }
+    if nonzero {
+        return Some("pcr12-sysfs");
+    }
+    if bad || read == 0 {
+        return Some("pcr12-unreadable");
+    }
+    None
+}
+
+/// foil-var-bind reasons that belong to the node, not to the release: no new release opens /var
+/// there, so an assessed entry stays up in diagnostics instead of rebooting into a rollback.
+/// Secure Boot off (sb-off, sb-unknown, sb-log) is a setting of the node's firmware: a node reason too.
+/// It never stays on an assessed entry all the same, the API is denied for it (novar_denied, rule v3.5 unchanged).
+/// no-tpm and no-sha256-bank are not here since r10 (tc variant B): Secure Boot cannot be judged there, novar_denied
+/// denies the API for them (tpm-unknown-bind), so they could never stay on an assessed entry anyway; the console code 3
+/// stays theirs (bind_reason_code).
+pub const VAR_NODE_REASONS: [&str; 5] = ["index-without-var", "handle-in-use", "sb-off", "sb-unknown", "sb-log"];
+
+/// boot-check without /var: true = stay up for diagnostics (exit 3, no reboot), false = fail (reboot; on an assessed
+/// entry that spends a try and in the end rolls back). A committed entry (not counted) always stays, as before. An
+/// assessed entry stays only for a node reason of foil-var-bind this boot (VAR_NODE_REASONS: the current refusal,
+/// binding=unbound, and the root, create_reason=, when there is one, both node reasons) and when the diagnostics API may
+/// come up (novar_denied empty): without the API nothing could be seen of a node held on an unproven entry.
+pub fn no_var_stays(root: &Path, counted: bool) -> bool {
+    no_var_stays_with(root, counted, novar_tls(root))
+}
+
+/// no_var_stays with the TLS fact given: "the API may come up" is novar_allowed_with (nothing denied and TLS there).
+pub fn no_var_stays_with(root: &Path, counted: bool, tls: bool) -> bool {
+    if !counted {
+        return true;
+    }
+    let unbound = matches!(read_var_bind(root), Some((b, _, _)) if b.trim() == "unbound");
+    let rs = var_bind_reasons(root);
+    let node = unbound && !rs.is_empty() && rs.iter().all(|r| VAR_NODE_REASONS.contains(&r.as_str()));
+    node && novar_allowed_with(root, tls)
+}
+
+/// Written by boot-check (under the root) before it stays up on an assessed entry: systemd-bless-boot is skipped on it
+/// (drop-in 50-foil-counted-only.conf), so the entry is not marked good by a boot that could not check it.
+pub const NO_BLESS_FLAG: &str = "run/foilbird/boot-check.no-bless";
+
+/// The decision of boot-check without /var under `root`: Ok(true) stay up (exit 3), Ok(false) fail (reboot). Staying
+/// on an assessed entry writes NO_BLESS_FLAG first; a flag that cannot be written is Err (the caller fails instead).
+pub fn no_var_decide(root: &Path, counted: bool) -> Result<bool, String> {
+    no_var_decide_with(root, counted, novar_tls(root))
+}
+
+/// no_var_decide with the TLS fact given.
+pub fn no_var_decide_with(root: &Path, counted: bool, tls: bool) -> Result<bool, String> {
+    if !no_var_stays_with(root, counted, tls) {
+        return Ok(false);
+    }
+    if counted {
+        let f = root.join(NO_BLESS_FLAG);
+        fs::create_dir_all(f.parent().unwrap()).and_then(|_| fs::write(&f, b"")).map_err(|e| format!("{}: {e}", f.display()))?;
+    }
+    Ok(true)
+}
+
+/// foil-agent-novar.service (ExecCondition): novar_denied is empty and there is TLS material without /var (novar_tls).
+pub fn novar_allowed(root: &Path) -> bool {
+    novar_allowed_with(root, novar_tls(root))
+}
+
+/// novar_allowed with the TLS fact given.
+pub fn novar_allowed_with(root: &Path, tls: bool) -> bool {
+    tls && novar_denied(root).is_empty()
+}
+
+/// The tail of the console line when nothing denies the API but there is no TLS material for it.
+pub const NO_TLS_TAIL: &str = "no diagnostics API (no TLS material without /var)";
+
+/// TLS material for the agent without /var under `root`. The product has none: no credentials (the units import none),
+/// the bridge's TLS lives on /var. A lab build (feature esp-bridge-tls) reads the ESP bridge: agent.tls-cert there.
+pub fn novar_tls(root: &Path) -> bool {
+    cfg!(feature = "esp-bridge-tls") && root.join("boot/loader/foilbird/agent.tls-cert").exists()
+}
+
+/// The console line when create could not tell whether a var partition exists: the boot keeps waiting for the var
+/// devices as before (no mask); the code and the reason token, no detail (the detail goes to GetHealth over mTLS).
+pub fn var_unknown_console(code: u32, reason: &str) -> String {
+    format!("foilbird: var state unknown, waiting: code={code} reason={reason}")
+}
+
+/// Job ids of `units` in the output of `systemctl list-jobs --no-legend --plain` ("<id> <unit> <type> <state>").
+pub fn jobs_of(list: &str, units: &[&str]) -> Vec<String> {
+    list.lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            let (id, unit) = (f.next()?, f.next()?);
+            (id.bytes().all(|b| b.is_ascii_digit()) && units.contains(&unit)).then(|| id.to_string())
+        })
+        .collect()
+}
+
+/// (LoadState, FragmentPath) from `systemctl show -p LoadState -p FragmentPath <unit>`; "" for a missing line.
+pub fn load_and_fragment(show: &str) -> (String, String) {
+    let get = |k: &str| show.lines().find_map(|l| l.strip_prefix(k)).unwrap_or("").trim().to_string();
+    (get("LoadState="), get("FragmentPath="))
+}
+
+/// The line after the mask for each masked unit (journal and console): the witness that the mask is in effect.
+pub fn var_absent_unit_line(unit: &str, load: &str, fragment: &str) -> String {
+    format!("foilbird: no var partition: {unit} LoadState={load} FragmentPath={}", if fragment.is_empty() { "-" } else { fragment })
+}
+
+/// The summary line after the mask, the reload and the cancel.
+pub fn var_absent_console(cancelled: &[String]) -> String {
+    format!(
+        "foilbird: no var partition: var.mount, foil-var-unlock, foil-var-plain-refused masked for this boot; device jobs cancelled: {}",
+        if cancelled.is_empty() { "none".to_string() } else { cancelled.join(" ") }
+    )
+}
 
 /// Keys whose non-empty value is an incident (unknown or foreign key material on /var): CRITICAL, never gating.
 const SLOT_ALERTS: &[(&str, &str)] = &[
@@ -334,7 +847,15 @@ pub fn var_slots_status(text: Option<&str>) -> (CheckStatus, String) {
     }
     let op = get("op").chars().filter(|c| c.is_ascii_alphanumeric() || "-._~+".contains(*c)).take(80).collect::<String>();
     let at = get("time_unix").parse::<u64>().unwrap_or(0);
-    let tail = format!("{}(report of {op} at {at})", if done.is_empty() { String::new() } else { format!("done: {}; ", done.join(" ")) });
+    // T' of an open dbx update: the token of the next PCR 7 until the commit, not an alert; the status is unchanged
+    let dbx = match get("dbx_update_token").parse::<u32>() {
+        Ok(t) => {
+            let step = get("dbx_update_step").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(24).collect::<String>();
+            format!("dbx update at step {step}: token {t} is the next PCR 7's token until the commit; ")
+        }
+        Err(_) => String::new(),
+    };
+    let tail = format!("{dbx}{}(report of {op} at {at})", if done.is_empty() { String::new() } else { format!("done: {}; ", done.join(" ")) });
     if alerts.is_empty() {
         (CheckStatus::Pass, format!("no unknown key material on /var; {tail}"))
     } else {
@@ -360,6 +881,154 @@ fn check_var_slots(path: &Path) -> HealthCheck {
         }
     }
     check("var-key-slots", st, d)
+}
+
+/// The record of foil-var-epoch early (foil-var-selfenroll.service, before the sysinit phase) under the root: whether a
+/// token of the booted PCR epoch opens /var in the early boot phase, rewritten once per boot (format of that unit).
+pub const VAR_EARLY_REPORT: &str = "run/foilbird/var-epoch/early";
+/// The var partition holds LUKS2 (udev 61-foil-var.rules), under the root. Not visible to a unit with PrivateDevices=yes
+/// (foil-agent, foil-boot-check): there the opened device of /var tells it (`selfenroll_check_in`).
+const VAR_LUKS_LINK: &str = "dev/disk/foilbird/var-luks";
+/// The dm-crypt device foil-var-bind opens /var as (MAPNAME of foil-var-bind.c).
+const VAR_MAPPER: &str = "/dev/mapper/var";
+/// A lab build that accepts a plain /var carries this file in its /usr (tests/overlays/lab-plain-var; tools/lab-gate reports
+/// it), under the root. Without it the image declares an encrypted /var (repart.d/30-var.conf Encrypt=tpm2).
+const LAB_PLAIN_VAR: &str = "usr/lib/foilbird/lab-plain-var";
+/// Keys of the early record that var-selfenroll reads; each at most once.
+const EARLY_KEYS: &[&str] = &["schema", "boot_id", "epoch", "verdict", "reason", "selfenroll", "added_token"];
+
+/// A record value in a detail: [A-Za-z0-9._-] only, at most 40 bytes; "-" when nothing is left.
+fn record_token(s: &str) -> String {
+    let t: String = s.chars().filter(|c| c.is_ascii_alphanumeric() || "._-".contains(*c)).take(40).collect();
+    if t.is_empty() { "-".into() } else { t }
+}
+
+/// var-selfenroll (pure, for tests): the early record (None = no record) against this boot's id, on a node whose /var is
+/// LUKS2 and mounted. Pass when a token of the booted epoch with our policy opened /var in the early phase of this boot
+/// (selfenroll=present) or was added and tested there (added). Otherwise Fail, the class first in the detail:
+/// `refused:<reason>` (the unit refused), `no-record`, `other-boot`, `record-inconsistent` (schema, a key missing or
+/// twice, verdict=ok without present/added, not UTF-8). Fail-closed: anything not understood fails.
+pub fn selfenroll_status(record: Option<&[u8]>, boot_id: &str) -> (CheckStatus, String) {
+    let fail = |class: &str, d: String| (CheckStatus::Fail, format!("{class}: {d}"));
+    let bad = |d: String| fail("record-inconsistent", d);
+    let Some(raw) = record else {
+        return fail("no-record", "no record of this boot's early phase (/run/foilbird/var-epoch/early): foil-var-selfenroll did not run or did not finish".into());
+    };
+    let Ok(text) = std::str::from_utf8(raw) else { return bad("record not UTF-8".into()) };
+    let mut kv: HashMap<&str, &str> = HashMap::new();
+    for l in text.lines().filter(|l| !l.is_empty()) {
+        let Some((k, v)) = l.split_once('=') else { return bad("a line without '='".into()) };
+        if kv.insert(k, v).is_some() && EARLY_KEYS.contains(&k) {
+            return bad(format!("{k}= twice"));
+        }
+    }
+    if let Some(k) = EARLY_KEYS.iter().find(|k| !kv.contains_key(*k)) {
+        return bad(format!("no {k}="));
+    }
+    if kv["schema"] != "1" {
+        return bad(format!("schema {}, not 1", record_token(kv["schema"])));
+    }
+    if kv["boot_id"] != boot_id.trim() || boot_id.trim().is_empty() {
+        return fail("other-boot", format!("record of boot {}, this boot {}", record_token(kv["boot_id"]), record_token(boot_id.trim())));
+    }
+    let epoch = kv["epoch"];
+    if epoch.is_empty() || !epoch.bytes().all(|b| b.is_ascii_digit()) || epoch.len() > 9 {
+        return bad(format!("epoch {} not a number", record_token(epoch)));
+    }
+    match (kv["verdict"], kv["selfenroll"]) {
+        ("refused", _) => fail(&format!("refused:{}", record_token(kv["reason"])), format!("no token of epoch {epoch} opens /var in the early boot phase")),
+        ("ok", "present") => (CheckStatus::Pass, format!("token of epoch {epoch} present")),
+        ("ok", "added") => match kv["added_token"].parse::<u32>() {
+            Ok(n) => (CheckStatus::Pass, format!("token of epoch {epoch} added (token {n})")),
+            Err(_) => bad(format!("selfenroll=added, added_token {} not a number", record_token(kv["added_token"]))),
+        },
+        ("ok", s) => bad(format!("verdict=ok, selfenroll={}", record_token(s))),
+        (v, _) => bad(format!("verdict={}", record_token(v))),
+    }
+}
+
+/// var-selfenroll under `root` ("/" on the node). `var` = the source of the /var mount and the dm uuid of its device
+/// (None = /var not mounted). What /var must be comes from the image, not from the node: without `LAB_PLAIN_VAR` in its
+/// /usr the image declares an encrypted /var, so /var not mounted fails `no-var` and a /var that shows no sign of LUKS2
+/// (`var_luks_in`) fails `not-luks` (without /var var-mounted fails too: docs/disk-encryption.md, "When no token opens
+/// /var"). Not applicable (Pass, "n/a") only in a lab build with `LAB_PLAIN_VAR`: there /var not mounted (var-mounted
+/// answers) or a plain /var. A LUKS2 /var without the link needs the record all the same (the unit did not run, so
+/// no-record).
+pub fn selfenroll_check_in(root: &Path, var: Option<(&str, Option<&str>)>) -> (CheckStatus, String) {
+    let lab_plain = root.join(LAB_PLAIN_VAR).symlink_metadata().is_ok();
+    let Some((src, uuid)) = var else {
+        if lab_plain {
+            return (CheckStatus::Pass, "n/a: /var not mounted (var-mounted answers)".into());
+        }
+        return (CheckStatus::Fail, "no-var: the image declares an encrypted /var (repart.d/30-var.conf Encrypt=tpm2), /var is not mounted".into());
+    };
+    if !var_luks_in(root, src, uuid) {
+        if lab_plain {
+            return (CheckStatus::Pass, "n/a: lab plain /var (lab-plain-var)".into());
+        }
+        return (
+            CheckStatus::Fail,
+            format!("not-luks: the image declares an encrypted /var (repart.d/30-var.conf Encrypt=tpm2), /var from {src} is not LUKS2"),
+        );
+    }
+    let bid = fs::read_to_string(root.join("proc/sys/kernel/random/boot_id")).unwrap_or_default();
+    match fs::read(root.join(VAR_EARLY_REPORT)) {
+        Ok(b) => selfenroll_status(Some(&b), &bid),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => selfenroll_status(None, &bid),
+        Err(e) => (CheckStatus::Fail, format!("record-inconsistent: record unreadable: {e}")),
+    }
+}
+
+/// The var partition is LUKS2 (pure over `root`): the var-luks link, or /var from /dev/mapper/var, or its dm device a
+/// LUKS2 one (`uuid`). The agent units run with PrivateDevices=yes and never see the link: the other two tell it there.
+pub fn var_luks_in(root: &Path, src: &str, uuid: Option<&str>) -> bool {
+    root.join(VAR_LUKS_LINK).symlink_metadata().is_ok() || src == VAR_MAPPER || uuid.is_some_and(|u| u.starts_with("CRYPT-LUKS2-"))
+}
+
+/// The source of the /var mount and the dm uuid of its device (None = /var not mounted).
+fn var_source(mi: &[(String, String, String)]) -> Option<(String, Option<String>)> {
+    var_source_in(Path::new("/"), mi)
+}
+
+/// `var_source` with /sys under `root` (pure over `root`, for tests).
+fn var_source_in(root: &Path, mi: &[(String, String, String)]) -> Option<(String, Option<String>)> {
+    mi.iter().rev().find(|m| m.1 == "/var").map(|(dev, _, src)| {
+        let d = root.join(format!("sys/dev/block/{dev}/dm"));
+        (src.clone(), d.exists().then(|| read_trim(d.join("uuid"))))
+    })
+}
+
+/// /var is mounted from a LUKS2 var partition on this node (`var_luks_in` over "/").
+pub fn var_luks() -> bool {
+    var_source(&mountinfo()).is_some_and(|(s, u)| var_luks_in(Path::new("/"), &s, u.as_deref()))
+}
+
+/// What boot-check does with var-selfenroll (pure, for tests): a pass passes; a failure on an entry with a boot counter
+/// fails the boot (FailureAction=reboot, the tries run out, the previous release boots, its token was not wiped); on a
+/// committed entry there is nothing to roll back to and a reboot would loop: no reboot, an incident (exit status 3), but
+/// only when var-selfenroll is the only hard failure: with another one (usr-verity, kubelet-crashloop, gpu) boot-check
+/// fails as it did without var-selfenroll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelfenrollDecision {
+    Pass,
+    NoReboot,
+    Fail,
+}
+
+pub fn selfenroll_decide(counted: bool, status: CheckStatus, other_hard_failure: bool) -> SelfenrollDecision {
+    match (status, counted, other_hard_failure) {
+        (CheckStatus::Fail, false, false) => SelfenrollDecision::NoReboot,
+        (CheckStatus::Fail, _, _) => SelfenrollDecision::Fail,
+        _ => SelfenrollDecision::Pass,
+    }
+}
+
+/// var-selfenroll: gating. The early phase of a release of a new PCR epoch did not leave a token of that epoch opening
+/// /var -> the boot is not committed (rollback on a counted entry); the class goes to the rollback reason.
+fn check_var_selfenroll(mi: &[(String, String, String)]) -> HealthCheck {
+    let var = var_source(mi);
+    let (st, d) = selfenroll_check_in(Path::new("/"), var.as_ref().map(|(s, u)| (s.as_str(), u.as_deref())));
+    check("var-selfenroll", st, d)
 }
 
 /// ESP mount point (systemd-gpt-auto-generator automount, idle timeout: not mounted at rest is normal).
@@ -470,16 +1139,20 @@ async fn check_var(mi: &[(String, String, String)]) -> HealthCheck {
         Some(
             rows.into_iter()
                 // foil-var-plain-refused: a plain var partition refused by a product image (docs/disk-encryption.md)
-                .filter(|r| r.0 == "var.mount" || ((r.0.starts_with("systemd-cryptsetup@") || r.0 == "foil-var-plain-refused.service") && r.3 == "failed"))
+                .filter(|r| r.0 == "var.mount" || ((r.0.starts_with("systemd-cryptsetup@") || r.0 == "foil-var-unlock.service" || r.0 == "foil-var-plain-refused.service") && r.3 == "failed"))
                 .map(|r| format!("{}: {}/{}", r.0, r.3, r.4))
                 .collect(),
         )
     }
     .await;
-    let detail = match why {
-        Some(v) if !v.is_empty() => format!("CRITICAL: /var is not mounted; {}", v.join(", ")),
-        _ => "CRITICAL: /var is not mounted".to_string(),
-    };
+    // the cause first: the detail is clipped to 256 bytes
+    let mut detail = "CRITICAL: /var is not mounted".to_string();
+    if let Some((code, class, d)) = read_var_unlock(Path::new(VAR_UNLOCK_REPORT)) {
+        detail.push_str(&format!("; code {code} ({class}): {d}"));
+    }
+    if let Some(v) = why.filter(|v| !v.is_empty()) {
+        detail.push_str(&format!("; {}", v.join(", ")));
+    }
     check("var-mounted", CheckStatus::Fail, detail)
 }
 
@@ -900,16 +1573,37 @@ pub async fn ntp_servers() -> String {
     r.unwrap_or_else(|| "timesyncd not reachable over D-Bus".into())
 }
 
-async fn check_time(profile: Profile, run_dir: &Path) -> HealthCheck {
+/// time-synced detail without /var: timesyncd is not asked (see check_time).
+pub const NTP_NOT_QUERIED: &str = "timesyncd not queried without /var";
+
+async fn check_time(profile: Profile, run_dir: &Path, var_mounted: bool) -> HealthCheck {
     let synced = clock_synced();
     let first_join = profile == Profile::K8s && !Path::new(KUBELET_CONF).exists();
     let wait = read_trim(run_dir.join(TIME_WAIT_RESULT));
-    let servers = ntp_servers().await;
+    // Without /var the clock state comes from adjtimex only: systemd-timesyncd has StateDirectory= (an implicit
+    // RequiresMountsFor=/var/lib/systemd/timesync), so a D-Bus activation of timesync1 would start var.mount again,
+    // and with it foil-var-unlock, and wait for it (the D-Bus call times out after 25 s).
+    let servers = if var_mounted { ntp_servers().await } else { NTP_NOT_QUERIED.to_string() };
     let (st, detail) = time_check(synced, first_join, (!wait.is_empty()).then_some(wait.as_str()), &servers);
     check("time-synced", st, detail)
 }
 
 async fn check_failed_units() -> HealthCheck {
+    // the names of the failed units (ListUnits), so that a failure is visible without ListUnits (diagnostics-only mode)
+    let names: Vec<String> = async {
+        type Row = (String, String, String, String, String, String, zbus::OwnedObjectPath, u32, String, zbus::OwnedObjectPath);
+        let c = zbus::Connection::system().await.ok()?;
+        let rows: Vec<Row> = c
+            .call_method(Some("org.freedesktop.systemd1"), "/org/freedesktop/systemd1", Some("org.freedesktop.systemd1.Manager"), "ListUnits", &())
+            .await
+            .ok()?
+            .body()
+            .deserialize()
+            .ok()?;
+        Some(rows.into_iter().filter(|r| r.3 == "failed").map(|r| r.0).collect())
+    }
+    .await
+    .unwrap_or_default();
     let r: Option<u32> = async {
         let c = zbus::Connection::system().await.ok()?;
         let reply = c
@@ -928,7 +1622,8 @@ async fn check_failed_units() -> HealthCheck {
     .await;
     match r {
         Some(0) => check("no-failed-units", CheckStatus::Pass, "0 failed units"),
-        Some(n) => check("no-failed-units", CheckStatus::Warn, format!("{n} failed units")),
+        Some(n) if names.is_empty() => check("no-failed-units", CheckStatus::Warn, format!("{n} failed units")),
+        Some(n) => check("no-failed-units", CheckStatus::Warn, format!("{n} failed units: {}", names.join(", "))),
         None => check("no-failed-units", CheckStatus::Warn, "systemd D-Bus not reachable"),
     }
 }
@@ -1290,7 +1985,10 @@ pub async fn health_in(profile: Profile, run_dir: &Path) -> Vec<HealthCheck> {
     let k8s = profile == Profile::K8s;
     let kubelet = check_kubelet(profile).await;
     // required units: the agent and its configuration; on k8s-worker also containerd and the CDI generator
-    let mut units = vec![check_agent_api(check_unit(conn.as_ref(), "agent", "foil-agent.service").await).await, check_unit(conn.as_ref(), "foil-config", "foil-config.service").await];
+    // without /var the agent runs as foil-agent-novar.service (diagnostics only); foil-agent.service is skipped
+    let var_mounted = mi.iter().any(|m| m.1 == "/var");
+    let agent_unit = if var_mounted { "foil-agent.service" } else { "foil-agent-novar.service" };
+    let mut units = vec![check_agent_api(check_unit(conn.as_ref(), "agent", agent_unit).await).await, check_unit(conn.as_ref(), "foil-config", "foil-config.service").await];
     // the driver had its chance: on k8s-worker by the CDI unit (cdi_state: finished, absent, masked, broken, or D-Bus
     // silent for 120 s); elsewhere 2 minutes after boot
     let (cdi, settled) = if k8s {
@@ -1306,12 +2004,12 @@ pub async fn health_in(profile: Profile, run_dir: &Path) -> Vec<HealthCheck> {
     } else {
         (Cdi::NotExpected, uptime_seconds() >= 120)
     };
-    let mut v = vec![check_usr_verity(&mi), check_var(&mi).await, check_var_slots(Path::new(VAR_SLOTS_REPORT)), check_esp()];
+    let mut v = vec![check_usr_verity(&mi), check_var(&mi).await, check_var_selfenroll(&mi), check_var_slots(Path::new(VAR_SLOTS_REPORT)), check_esp()];
     v.extend(units);
     v.extend([
         check_network_config(conn.as_ref(), Path::new("/run/systemd/network")).await,
         check_default_route(),
-        check_time(profile, run_dir).await,
+        check_time(profile, run_dir, var_mounted).await,
         check_failed_units().await,
         kubelet.clone(),
         check_kubelet_crashloop(profile, kubelet.status == CheckStatus::Pass as i32).await,
@@ -1336,6 +2034,550 @@ pub fn overall(checks: &[HealthCheck]) -> CheckStatus {
 
 #[cfg(test)]
 mod tests {
+    /// Why /var was not opened, from the device links (foil-var-report): the code per cause, the report file round
+    /// trip, and a console line with the class and the code only.
+    #[test]
+    fn var_unlock_cause_codes() {
+        use super::{read_var_unlock, var_unlock_cause, var_unlock_report};
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("foil-varcause-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let touch = |p: &str| {
+            let f = root.join(p);
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(f, b"").unwrap();
+        };
+        assert_eq!(var_unlock_cause(&root).0, 0, "no var partition link: other");
+        touch("dev/disk/foilbird/var-luks");
+        assert_eq!(var_unlock_cause(&root).0, 3, "LUKS2 without a TPM device");
+        touch("dev/tpmrm0");
+        let (code, class, detail) = var_unlock_cause(&root);
+        assert_eq!((code, class), (2, "no-token"));
+        touch("dev/mapper/var");
+        assert_eq!(var_unlock_cause(&root).0, 0, "open but not mounted: other");
+        // foil-var-bind verdict of this boot: unbound -> 4 (no sha256 bank -> 3); of another boot or bound -> ignored
+        fs::remove_file(root.join("dev/mapper/var")).unwrap();
+        touch("proc/sys/kernel/random/boot_id");
+        fs::write(root.join("proc/sys/kernel/random/boot_id"), b"b1\n").unwrap();
+        touch("run/foilbird/var-bind");
+        let vb = |t: &str| fs::write(root.join("run/foilbird/var-bind"), t).unwrap();
+        vb("boot_id=b1\nbinding=unbound\nreason=content\ndetail=binding differs\n");
+        let (c4, k4, d4) = var_unlock_cause(&root);
+        assert_eq!((c4, k4), (4, "var-unbound"));
+        assert!(d4.starts_with("content: binding differs"));
+        vb("boot_id=b1\nbinding=unbound\nreason=no-sha256-bank\ndetail=x\n");
+        assert_eq!(var_unlock_cause(&root).0, 3, "no sha256 bank: no-tpm");
+        vb("boot_id=b0\nbinding=unbound\nreason=content\ndetail=x\n");
+        assert_eq!(var_unlock_cause(&root).0, 2, "a verdict of another boot is ignored");
+        vb("boot_id=b1\nbinding=bound\nopen=no-token\ndetail=x\n");
+        assert_eq!(var_unlock_cause(&root).0, 2, "bound, no token opened: no-token");
+        fs::remove_file(root.join("dev/disk/foilbird/var-luks")).unwrap();
+        vb("boot_id=b1\nbinding=unbound\nreason=index-without-var\ndetail=x\n");
+        assert_eq!(var_unlock_cause(&root).0, 4, "binding without /var: var-unbound");
+        fs::remove_file(root.join("dev/tpmrm0")).unwrap();
+        assert_eq!(var_unlock_cause(&root).0, 3, "unbound without a TPM device: no-tpm");
+        touch("dev/disk/foilbird/var-plain-refused");
+        assert_eq!(var_unlock_cause(&root).1, "plain-refused");
+        let f = root.join("var-unlock");
+        fs::write(&f, var_unlock_report(code, class, &format!("{detail}\nsecond line"))).unwrap();
+        let (c, k, d) = read_var_unlock(&f).unwrap();
+        assert_eq!((c, k.as_str()), (2, "no-token"));
+        assert!(d.starts_with(&detail) && !d.contains('\n'));
+        assert!(read_var_unlock(&root.join("absent")).is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The console line of an unopened /var: the old prefix, state, reason token, the API or the security tail from
+    /// novar_denied (the same decision as foil-agent-novar's ExecCondition), never the detail.
+    #[test]
+    fn var_unlock_line_forms() {
+        use super::{var_unlock_console, var_unlock_line_with};
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("foil-varline-{}", std::process::id()));
+        let api = "; diagnostics API :7443 (mTLS)";
+        let set = |bind: Option<&str>, pcr: Option<&str>| {
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(root.join("proc/sys/kernel/random")).unwrap();
+            fs::create_dir_all(root.join("run/foilbird")).unwrap();
+            fs::write(root.join("proc/sys/kernel/random/boot_id"), b"b1\n").unwrap();
+            fs::create_dir_all(root.join("sys/firmware/efi/efivars")).unwrap();
+            fs::write(root.join(super::SECUREBOOT_EFIVAR), [6u8, 0, 0, 0, 1]).unwrap();
+            if let Some(t) = bind {
+                fs::write(root.join("run/foilbird/var-bind"), t).unwrap();
+            }
+            if let Some(v) = pcr {
+                fs::create_dir_all(root.join("sys/class/tpm/tpm0/pcr-sha256")).unwrap();
+                fs::write(root.join("sys/class/tpm/tpm0/pcr-sha256/12"), v).unwrap();
+            }
+        };
+        let zero = "0".repeat(64);
+        let one = format!("{}01", "0".repeat(62));
+        for (what, bind, pcr, code, class, want) in [
+            ("absent, index-without-var", Some("boot_id=b1\nvar=absent\nbinding=unbound\nreason=index-without-var\ndetail=NV index 0x1500016 exists\n"), Some(zero.as_str()), 4, "var-unbound",
+             format!("foilbird: /var not opened, code 4: state=absent reason=index-without-var{api}")),
+            ("unknown, gpt-read", Some("boot_id=b1\nvar=unknown\nbinding=unbound\nreason=gpt-read\ndetail=x\n"), Some(zero.as_str()), 4, "var-unbound",
+             format!("foilbird: /var not opened, code 4: state=unknown reason=gpt-read{api}")),
+            ("unbound at unlock, tpm-nv: Secure Boot unknown (r10)", Some("boot_id=b1\nbinding=unbound\nreason=tpm-nv\ndetail=x\n"), Some(zero.as_str()), 4, "var-unbound",
+             "foilbird: /var not opened, code 4: state=unbound reason=tpm-nv; security: no diagnostics API (untrusted boot inputs: tpm-unknown-bind)".to_string()),
+            ("create refused pcr-sig, unlock no-index: the root and unlock= (r10, cell B)",
+             Some("boot_id=b1\ncreated=this-boot\nvar=present\ncreate_reason=pcr-sig\nbinding=unbound\nreason=no-index\ndetail=x\n"), Some(zero.as_str()), 4, "var-unbound",
+             format!("foilbird: /var not opened, code 4: state=unbound reason=pcr-sig unlock=no-index{api}")),
+            ("create_reason = reason: one token, no unlock=", Some("boot_id=b1\nvar=absent\ncreate_reason=index-without-var\nbinding=unbound\nreason=index-without-var\ndetail=x\n"), Some(zero.as_str()), 4, "var-unbound",
+             format!("foilbird: /var not opened, code 4: state=absent reason=index-without-var{api}")),
+            ("create refused sb-off, unlock another reason: the root denies", Some("boot_id=b1\nvar=present\ncreate_reason=sb-off\nbinding=unbound\nreason=no-index\ndetail=x\n"), Some(zero.as_str()), 4, "var-unbound",
+             "foilbird: /var not opened, code 4: state=unbound reason=sb-off unlock=no-index; security: Secure Boot is off, no diagnostics API (untrusted boot inputs: sb-off-bind)".to_string()),
+            ("create refused pcr-sig, unlock bound but no token: the root, no unlock=", Some("boot_id=b1\nvar=present\ncreate_reason=pcr-sig\nbinding=bound\nopen=no-token\ndetail=x\n"), Some(zero.as_str()), 2, "no-token",
+             format!("foilbird: /var not opened, code 2: state=unbound reason=pcr-sig{api}")),
+            ("bound, no token: the class", Some("boot_id=b1\nbinding=bound\nopen=no-token\ndetail=x\n"), Some(zero.as_str()), 2, "no-token",
+             format!("foilbird: /var not opened, code 2: state=unbound reason=no-token{api}")),
+            ("no file, plain refused", None, None, 1, "plain-refused",
+             format!("foilbird: /var not opened, code 1: state=unbound reason=plain-refused{api}")),
+            ("pcr12 at create", Some("boot_id=b1\nvar=absent\nbinding=unbound\nreason=pcr12\npcr12=00ff\ndetail=x\n"), Some(one.as_str()), 4, "var-unbound",
+             "foilbird: /var not opened, code 4: state=absent reason=pcr12; security: no diagnostics API (untrusted boot inputs: pcr12-sysfs, pcr12-bind)".to_string()),
+            ("pcr12 bind only (no tpm0)", Some("boot_id=b1\nbinding=unbound\nreason=pcr12\ndetail=x\n"), None, 4, "var-unbound",
+             "foilbird: /var not opened, code 4: state=unbound reason=pcr12; security: no diagnostics API (untrusted boot inputs: pcr12-bind)".to_string()),
+            ("pcr unreadable", Some("boot_id=b1\nbinding=unbound\nreason=content\ndetail=x\n"), Some("junk"), 4, "var-unbound",
+             "foilbird: /var not opened, code 4: state=unbound reason=content; security: no diagnostics API (untrusted boot inputs: pcr12-unreadable)".to_string()),
+            ("sb-off at create, PCR 12 not empty: both causes", Some("boot_id=b1\nvar=absent\nbinding=unbound\nreason=sb-off\npcr12=00ff\ndetail=x\n"), Some(one.as_str()), 4, "var-unbound",
+             "foilbird: /var not opened, code 4: state=absent reason=sb-off; security: Secure Boot is off, no diagnostics API (untrusted boot inputs: sb-off-bind, pcr12-sysfs)".to_string()),
+            ("sb-off at unlock, PCR 12 empty", Some("boot_id=b1\nbinding=unbound\nreason=sb-off\ndetail=x\n"), Some(zero.as_str()), 4, "var-unbound",
+             "foilbird: /var not opened, code 4: state=unbound reason=sb-off; security: Secure Boot is off, no diagnostics API (untrusted boot inputs: sb-off-bind)".to_string()),
+            ("sb-log at create", Some("boot_id=b1\nvar=absent\nbinding=unbound\nreason=sb-log\ndetail=x\n"), Some(zero.as_str()), 4, "var-unbound",
+             "foilbird: /var not opened, code 4: state=absent reason=sb-log; security: Secure Boot is off, no diagnostics API (untrusted boot inputs: sb-log-bind)".to_string()),
+        ] {
+            set(bind, pcr);
+            let l = var_unlock_line_with(&root, code, class, true);
+            assert_eq!(l, want, "{what}");
+            assert!(l.starts_with(&format!("foilbird: /var not opened, code {code}")), "{what}: the harness prefix");
+            assert!(!l.contains("detail") && !l.contains("NV index") && !l.contains("exists"), "{what}: no detail");
+        }
+        assert_eq!(var_unlock_console(3, "unbound", "no-tpm", None, &[], true), format!("foilbird: /var not opened, code 3: state=unbound reason=no-tpm{api}"));
+        assert_eq!(var_unlock_console(4, "unbound", "pcr-sig", Some("no-index"), &[], true), format!("foilbird: /var not opened, code 4: state=unbound reason=pcr-sig unlock=no-index{api}"));
+        // tpm-unknown-bind is not sb-*: the Secure Boot phrase comes from the efivar here, not from the TPM
+        assert_eq!(var_unlock_console(3, "absent", "no-tpm", None, &["tpm-unknown-bind"], true),
+                   "foilbird: /var not opened, code 3: state=absent reason=no-tpm; security: no diagnostics API (untrusted boot inputs: tpm-unknown-bind)");
+        assert_eq!(
+            var_unlock_console(3, "absent", "no-tpm", None, &["tpm-unknown-bind", "sb-off-efivar"], true),
+            "foilbird: /var not opened, code 3: state=absent reason=no-tpm; security: Secure Boot is off, no diagnostics API (untrusted boot inputs: tpm-unknown-bind, sb-off-efivar)"
+        );
+        assert_eq!(
+            var_unlock_console(4, "absent", "sb-off", None, &["sb-off-bind", "sb-off-efivar", "pcr12-sysfs"], true),
+            "foilbird: /var not opened, code 4: state=absent reason=sb-off; security: Secure Boot is off, no diagnostics API (untrusted boot inputs: sb-off-bind, sb-off-efivar, pcr12-sysfs)"
+        );
+        // the efivar alone (no bind refusal): Secure Boot phrase too
+        set(Some("boot_id=b1\nbinding=unbound\nreason=content\ndetail=x\n"), Some(&zero));
+        fs::remove_file(root.join(super::SECUREBOOT_EFIVAR)).unwrap();
+        assert_eq!(var_unlock_line_with(&root, 4, "var-unbound", true),
+                   "foilbird: /var not opened, code 4: state=unbound reason=content; security: Secure Boot is off, no diagnostics API (untrusted boot inputs: sb-off-efivar)");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// foil-var-bind reasons of an unbound verdict (TPM device and LUKS2 link present): no-tpm and no-sha256-bank -> 3,
+    /// every other reason -> 4, an unknown, empty, missing or non-UTF-8 one too (never 0); the detail starts with
+    /// "<reason>: " and ends with " (foil-var-bind)".
+    #[test]
+    fn var_unlock_cause_bind_reasons() {
+        use super::var_unlock_cause;
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("foil-varreason-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for p in ["dev/disk/foilbird/var-luks", "dev/tpmrm0", "proc/sys/kernel/random/boot_id", "run/foilbird/var-bind"] {
+            fs::create_dir_all(root.join(p).parent().unwrap()).unwrap();
+            fs::write(root.join(p), b"").unwrap();
+        }
+        fs::write(root.join("proc/sys/kernel/random/boot_id"), b"b1\n").unwrap();
+        let vb = |t: &[u8]| fs::write(root.join("run/foilbird/var-bind"), t).unwrap();
+        for (reason, code, class) in [
+            ("no-tpm", 3, "no-tpm"),
+            ("no-sha256-bank", 3, "no-tpm"),
+            ("sb-off", 4, "var-unbound"),
+            ("sb-unknown", 4, "var-unbound"),
+            ("sb-log", 4, "var-unbound"),
+            ("pcr12", 4, "var-unbound"),
+            ("pcr-sig", 4, "var-unbound"),
+            ("pcr-key", 4, "var-unbound"),
+            ("handle-in-use", 4, "var-unbound"),
+            ("tpm-nv", 4, "var-unbound"),
+            ("zzz", 4, "var-unbound"),
+        ] {
+            vb(format!("boot_id=b1\nbinding=unbound\nreason={reason}\ndetail=d of {reason}\n").as_bytes());
+            let (c, k, d) = var_unlock_cause(&root);
+            assert_eq!((c, k), (code, class), "reason {reason}");
+            assert_eq!(d, format!("{reason}: d of {reason} (foil-var-bind)"), "reason {reason}");
+        }
+        for (what, t) in [
+            ("empty reason", &b"boot_id=b1\nbinding=unbound\nreason=\ndetail=x\n"[..]),
+            ("no reason line", &b"boot_id=b1\nbinding=unbound\ndetail=x\n"[..]),
+            ("reason not UTF-8", &b"boot_id=b1\nbinding=unbound\nreason=\xff\xfe\ndetail=x\n"[..]),
+        ] {
+            vb(t);
+            let (c, k, d) = var_unlock_cause(&root);
+            assert_eq!((c, k), (4, "var-unbound"), "{what}");
+            assert!(d.ends_with(": x (foil-var-bind)"), "{what}: {d}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// foil-var-absent: var=absent -> mask; var=unknown -> NO mask and the console line with the code and the reason token
+    /// (no detail); present, no var= line, no file, another boot, anything else -> nothing.
+    #[test]
+    fn var_absent_action_from_var_bind() {
+        use super::{var_absent_action, var_unknown_console, VarAbsent};
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("foil-varabsent-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("proc/sys/kernel/random")).unwrap();
+        fs::create_dir_all(root.join("run/foilbird")).unwrap();
+        fs::write(root.join("proc/sys/kernel/random/boot_id"), b"b1\n").unwrap();
+        assert_eq!(var_absent_action(&root), VarAbsent::Nothing, "no file");
+        let vb = |t: &[u8]| fs::write(root.join("run/foilbird/var-bind"), t).unwrap();
+        for (t, want) in [
+            (&b"boot_id=b1\nvar=absent\nbinding=unbound\nreason=index-without-var\ndetail=x\n"[..], VarAbsent::Mask),
+            (&b"boot_id=b1\nvar=absent \nbinding=unbound\nreason=pcr12\ndetail=x\n"[..], VarAbsent::Mask),
+            (&b"boot_id=b1\nvar=unknown\nbinding=unbound\nreason=gpt-read\ndetail=x\n"[..], VarAbsent::Wait { code: 4, reason: "gpt-read".into() }),
+            (&b"boot_id=b1\nvar=unknown\nbinding=unbound\nreason=repart\ndetail=x\n"[..], VarAbsent::Wait { code: 4, reason: "repart".into() }),
+            (&b"boot_id=b1\nvar=unknown\nbinding=unbound\nreason=no-tpm\ndetail=x\n"[..], VarAbsent::Wait { code: 3, reason: "no-tpm".into() }),
+            (&b"boot_id=b1\nvar=unknown\nbinding=unbound\nreason=Gpt Read;\xff\ndetail=x\n"[..], VarAbsent::Wait { code: 4, reason: "ptead".into() }),
+            (&b"boot_id=b1\nvar=unknown\nbinding=unbound\ndetail=x\n"[..], VarAbsent::Wait { code: 4, reason: "-".into() }),
+            (&b"boot_id=b1\nvar=present\nbinding=unbound\nreason=device\ndetail=x\n"[..], VarAbsent::Nothing),
+            (&b"boot_id=b1\nbinding=bound\nopen=opened\ndetail=x\n"[..], VarAbsent::Nothing),
+            (&b"boot_id=b1\nvar=\nbinding=unbound\n"[..], VarAbsent::Nothing),
+            (&b"boot_id=b1\nvar=ABSENT\n"[..], VarAbsent::Nothing),
+            (&b"boot_id=b0\nvar=absent\nbinding=unbound\nreason=index-without-var\n"[..], VarAbsent::Nothing),
+            (&b"var=absent\n"[..], VarAbsent::Nothing),
+        ] {
+            vb(t);
+            assert_eq!(var_absent_action(&root), want, "{}", String::from_utf8_lossy(t));
+        }
+        // unknown: no mask AND the line
+        vb(b"boot_id=b1\nvar=unknown\nbinding=unbound\nreason=sysfs\ndetail=cannot list /sys/class/block\n");
+        let VarAbsent::Wait { code, reason } = var_absent_action(&root) else { panic!("unknown must wait, not mask") };
+        let line = var_unknown_console(code, &reason);
+        assert_eq!(line, "foilbird: var state unknown, waiting: code=4 reason=sysfs");
+        assert!(!line.contains("cannot list"), "no detail on the console");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The diagnostics API without /var (every bank): denied when any bank's PCR 12 is not
+    /// zero, when tpm0 exists and no bank was read or one bank's file is garbage or of the wrong length, or when
+    /// foil-var-bind refused for PCR 12 this boot; allowed when the banks read are all zero (one is enough) and for no
+    /// tpm0 at all, both without that refusal.
+    #[test]
+    fn novar_denied_by_pcr12() {
+        use super::{novar_allowed_with, novar_denied};
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("foil-novarok-{}", std::process::id()));
+        let set = |tpm: bool, banks: &[(&str, &str)], bind: Option<&str>| {
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(root.join("proc/sys/kernel/random")).unwrap();
+            fs::create_dir_all(root.join("run/foilbird")).unwrap();
+            fs::write(root.join("proc/sys/kernel/random/boot_id"), b"b1\n").unwrap();
+            fs::create_dir_all(root.join("sys/firmware/efi/efivars")).unwrap();
+            fs::write(root.join(super::SECUREBOOT_EFIVAR), [6u8, 0, 0, 0, 1]).unwrap();
+            if tpm {
+                fs::create_dir_all(root.join("sys/class/tpm/tpm0")).unwrap();
+                fs::write(root.join("sys/class/tpm/tpm0/dev"), "254:0\n").unwrap();
+            }
+            for (alg, v) in banks {
+                let d = root.join(format!("sys/class/tpm/tpm0/pcr-{alg}"));
+                fs::create_dir_all(&d).unwrap();
+                fs::write(d.join("11"), "0".repeat(64)).unwrap();
+                if *v != "-" {
+                    fs::write(d.join("12"), v).unwrap();
+                }
+            }
+            if let Some(t) = bind {
+                fs::write(root.join("run/foilbird/var-bind"), t).unwrap();
+            }
+        };
+        let z = |n: usize| format!("{}\n", "0".repeat(n));
+        let nz = |n: usize| format!("{}AB\n", "0".repeat(n - 2));
+        let (z1, z256, z384, z512) = (z(40), z(64), z(96), z(128));
+        let (n1, n256, n384) = (nz(40), nz(64), nz(96));
+        let pcr12 = "boot_id=b1\nbinding=unbound\nreason=pcr12\ndetail=x\n";
+        let other = "boot_id=b1\nbinding=unbound\nreason=index-without-var\ndetail=x\n";
+        let low = format!("{}ab", "0".repeat(62));
+        let cases: Vec<(&str, bool, Vec<(&str, &str)>, Option<&str>, Option<&str>)> = vec![
+            ("sha256 zero", true, vec![("sha256", z256.as_str())], None, None),
+            ("only sha1 zero", true, vec![("sha1", z1.as_str())], None, None),
+            ("all four zero", true, vec![("sha1", z1.as_str()), ("sha256", z256.as_str()), ("sha384", z384.as_str()), ("sha512", z512.as_str())], None, None),
+            ("unknown alg, zero of even length", true, vec![("sm4x", "0000\n")], None, None),
+            ("zero, other refusal", true, vec![("sha256", z256.as_str())], Some(other), None),
+            ("zero, pcr12 of another boot", true, vec![("sha256", z256.as_str())], Some("boot_id=b0\nbinding=unbound\nreason=pcr12\n"), None),
+            ("sha1 not zero", true, vec![("sha1", n1.as_str())], None, Some("pcr12-sysfs")),
+            ("sha256 not zero", true, vec![("sha256", n256.as_str())], None, Some("pcr12-sysfs")),
+            ("sha256 not zero, lower case", true, vec![("sha256", low.as_str())], None, Some("pcr12-sysfs")),
+            ("sha256 zero + sha384 not zero", true, vec![("sha256", z256.as_str()), ("sha384", n384.as_str())], None, Some("pcr12-sysfs")),
+            ("zero + var-bind pcr12", true, vec![("sha256", z256.as_str())], Some(pcr12), Some("pcr12-bind")),
+            ("tpm0, no bank", true, vec![], None, Some("pcr12-unreadable")),
+            ("tpm0, bank without file 12", true, vec![("sha256", "-")], None, Some("pcr12-unreadable")),
+            ("sha1 zero + sha256 without file 12", true, vec![("sha1", z1.as_str()), ("sha256", "-")], None, Some("pcr12-unreadable")),
+            ("sha256 zero + sha1 garbage", true, vec![("sha256", z256.as_str()), ("sha1", "zzz\n")], None, Some("pcr12-unreadable")),
+            ("sha256 of sha1 length", true, vec![("sha256", z1.as_str())], None, Some("pcr12-unreadable")),
+            ("sha1 of sha256 length", true, vec![("sha1", z256.as_str())], None, Some("pcr12-unreadable")),
+            ("unknown alg, odd length", true, vec![("sm4x", "000\n")], None, Some("pcr12-unreadable")),
+            ("sha256 empty", true, vec![("sha256", "")], None, Some("pcr12-unreadable")),
+            ("no tpm0", false, vec![], None, None),
+            ("no tpm0 + var-bind pcr12", false, vec![], Some(pcr12), Some("pcr12-bind")),
+            ("no tpm0, other refusal", false, vec![], Some(other), None),
+        ];
+        for (what, tpm, banks, bind, want) in cases {
+            set(tpm, &banks, bind);
+            assert_eq!(novar_denied(&root), want.into_iter().collect::<Vec<_>>(), "{what}");
+            assert_eq!(novar_allowed_with(&root, true), want.is_none(), "{what}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The Secure Boot sources of novar_denied (r9): foil-var-bind's sb-* refusal of this boot and the SecureBoot efivar
+    /// (only ever a refusal); every source is listed, in order (sb-*-bind, sb-off-efivar, pcr12-*), and the list is
+    /// empty exactly when the API may start (novar_allowed).
+    #[test]
+    fn novar_denied_secure_boot() {
+        use super::{novar_allowed_with, novar_denied, SECUREBOOT_EFIVAR};
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("foil-novarsb-{}", std::process::id()));
+        let set = |efi: Option<&[u8]>, bind: Option<&str>, pcr12: Option<&str>| {
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(root.join("proc/sys/kernel/random")).unwrap();
+            fs::create_dir_all(root.join("run/foilbird")).unwrap();
+            fs::write(root.join("proc/sys/kernel/random/boot_id"), b"b1\n").unwrap();
+            if let Some(v) = efi {
+                fs::create_dir_all(root.join("sys/firmware/efi/efivars")).unwrap();
+                fs::write(root.join(SECUREBOOT_EFIVAR), v).unwrap();
+            }
+            if let Some(t) = bind {
+                fs::write(root.join("run/foilbird/var-bind"), t).unwrap();
+            }
+            if let Some(v) = pcr12 {
+                fs::create_dir_all(root.join("sys/class/tpm/tpm0/pcr-sha256")).unwrap();
+                fs::write(root.join("sys/class/tpm/tpm0/pcr-sha256/12"), v).unwrap();
+            }
+        };
+        let on: &[u8] = &[6, 0, 0, 0, 1];
+        let z = "0".repeat(64);
+        let nz = format!("{}ab", "0".repeat(62));
+        let vb = |r: &str| format!("boot_id=b1\nbinding=unbound\nreason={r}\ndetail=x\n");
+        let (sboff, sbunk, sblog, pcr12) = (vb("sb-off"), vb("sb-unknown"), vb("sb-log"), vb("pcr12"));
+        let (notpm, tpmnv, nobank, noidx) = (vb("no-tpm"), vb("tpm-nv"), vb("no-sha256-bank"), vb("no-index"));
+        let cases: Vec<(&str, Option<&[u8]>, Option<&str>, Option<&str>, Vec<&str>)> = vec![
+            ("efivar 1, nothing else: allowed (no causes)", Some(on), None, Some(z.as_str()), vec![]),
+            ("efivar 1, no tpm0: allowed", Some(on), None, None, vec![]),
+            ("bind sb-off", Some(on), Some(sboff.as_str()), Some(z.as_str()), vec!["sb-off-bind"]),
+            ("bind sb-unknown", Some(on), Some(sbunk.as_str()), Some(z.as_str()), vec!["sb-unknown-bind"]),
+            ("bind sb-log", Some(on), Some(sblog.as_str()), Some(z.as_str()), vec!["sb-log-bind"]),
+            ("bind sb-off, efivar 1: efivar allows nothing", Some(on), Some(sboff.as_str()), None, vec!["sb-off-bind"]),
+            ("efivar 0", Some(&[6u8, 0, 0, 0, 0][..]), None, Some(z.as_str()), vec!["sb-off-efivar"]),
+            ("efivar missing", None, None, Some(z.as_str()), vec!["sb-off-efivar"]),
+            ("efivar of 4 bytes", Some(&[6u8, 0, 0, 0][..]), None, Some(z.as_str()), vec!["sb-off-efivar"]),
+            ("efivar of 6 bytes", Some(&[6u8, 0, 0, 0, 1, 0][..]), None, Some(z.as_str()), vec!["sb-off-efivar"]),
+            ("efivar 2", Some(&[6u8, 0, 0, 0, 2][..]), None, Some(z.as_str()), vec!["sb-off-efivar"]),
+            ("sb-off + efivar 0 + PCR 12 not empty: all, in order", Some(&[6u8, 0, 0, 0, 0][..]), Some(sboff.as_str()), Some(nz.as_str()), vec!["sb-off-bind", "sb-off-efivar", "pcr12-sysfs"]),
+            ("sb-off + PCR 12 not empty: both", Some(on), Some(sboff.as_str()), Some(nz.as_str()), vec!["sb-off-bind", "pcr12-sysfs"]),
+            ("sb-off + PCR 12 unreadable", Some(on), Some(sboff.as_str()), Some("junk"), vec!["sb-off-bind", "pcr12-unreadable"]),
+            ("bind pcr12 + PCR 12 not empty: both pcr12 sources", Some(on), Some(pcr12.as_str()), Some(nz.as_str()), vec!["pcr12-sysfs", "pcr12-bind"]),
+            ("sb-off of another boot: not counted", Some(on), Some("boot_id=b0\nbinding=unbound\nreason=sb-off\n"), Some(z.as_str()), vec![]),
+            ("bound sb-off reason line ignored", Some(on), Some("boot_id=b1\nbinding=bound\nreason=sb-off\nopen=opened\n"), Some(z.as_str()), vec![]),
+            // r10 (tc variant B): Secure Boot not judged -> tpm-unknown-bind, from the current reason or the root
+            ("bind no-tpm", Some(on), Some(notpm.as_str()), None, vec!["tpm-unknown-bind"]),
+            ("bind tpm-nv", Some(on), Some(tpmnv.as_str()), Some(z.as_str()), vec!["tpm-unknown-bind"]),
+            ("bind no-sha256-bank", Some(on), Some(nobank.as_str()), Some(z.as_str()), vec!["tpm-unknown-bind"]),
+            ("bind no-tpm + efivar missing: both", None, Some(notpm.as_str()), None, vec!["tpm-unknown-bind", "sb-off-efivar"]),
+            ("create_reason no-tpm, unlock masked (reason the same)", Some(on), Some("boot_id=b1\nvar=absent\ncreate_reason=no-tpm\nbinding=unbound\nreason=no-tpm\n"), None, vec!["tpm-unknown-bind"]),
+            ("create_reason sb-off, unlock no-index: the root counts", Some(on), Some("boot_id=b1\ncreate_reason=sb-off\nbinding=unbound\nreason=no-index\n"), Some(z.as_str()), vec!["sb-off-bind"]),
+            ("create_reason tpm-nv, unlock sb-off: both", Some(on), Some("boot_id=b1\ncreate_reason=tpm-nv\nbinding=unbound\nreason=sb-off\n"), Some(z.as_str()), vec!["sb-off-bind", "tpm-unknown-bind"]),
+            ("create_reason pcr12, unlock no-index: pcr12-bind", Some(on), Some("boot_id=b1\ncreate_reason=pcr12\nbinding=unbound\nreason=no-index\n"), Some(z.as_str()), vec!["pcr12-bind"]),
+            ("create_reason pcr-sig, unlock no-index: release reasons, allowed", Some(on), Some("boot_id=b1\ncreate_reason=pcr-sig\nbinding=unbound\nreason=no-index\n"), Some(z.as_str()), vec![]),
+            ("create_reason sb-off of another boot: not counted", Some(on), Some("boot_id=b0\ncreate_reason=sb-off\nbinding=unbound\nreason=no-index\n"), Some(z.as_str()), vec![]),
+            // the r10 finding on the agent side: no-index with Secure Boot off leaves the efivar alone (the fix is the
+            // order of foil-var-bind's unlock: sb-off before no-index, esystest "order")
+            ("bind no-index, efivar 0: efivar only", Some(&[6u8, 0, 0, 0, 0][..]), Some(noidx.as_str()), Some(z.as_str()), vec!["sb-off-efivar"]),
+        ];
+        for (what, efi, bind, p12, want) in cases {
+            set(efi, bind, p12);
+            let got = novar_denied(&root);
+            assert_eq!(got, want, "{what}");
+            assert_eq!(novar_allowed_with(&root, true), want.is_empty(), "{what}: empty <=> allow");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Without TLS material for the API without /var (the product: never) nothing else changes in the
+    /// decision but the API does not come up: novar_allowed false, an assessed entry never stays (each assessed boot
+    /// rolls back), a committed one stays; the console line says so by its own tail, the security tail wins when the
+    /// API is denied anyway. TLS without /var exists only in a lab build (the ESP bridge).
+    #[test]
+    fn novar_without_tls() {
+        use super::{
+            no_var_decide_with, no_var_stays_with, novar_allowed_with, novar_tls, var_unlock_console, var_unlock_line_with, NO_BLESS_FLAG,
+            NO_TLS_TAIL,
+        };
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("foil-novartls-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("proc/sys/kernel/random")).unwrap();
+        fs::create_dir_all(root.join("run/foilbird")).unwrap();
+        fs::write(root.join("proc/sys/kernel/random/boot_id"), b"b1\n").unwrap();
+        fs::create_dir_all(root.join("sys/firmware/efi/efivars")).unwrap();
+        fs::write(root.join(super::SECUREBOOT_EFIVAR), [6u8, 0, 0, 0, 1]).unwrap();
+        fs::create_dir_all(root.join("sys/class/tpm/tpm0/pcr-sha256")).unwrap();
+        fs::write(root.join("sys/class/tpm/tpm0/pcr-sha256/12"), "0".repeat(64)).unwrap();
+        fs::write(root.join("run/foilbird/var-bind"), "boot_id=b1\nvar=absent\nbinding=unbound\nreason=index-without-var\ndetail=x\n").unwrap();
+        // the literal of the harness and the verdict, byte for byte
+        assert_eq!(NO_TLS_TAIL, "no diagnostics API (no TLS material without /var)");
+        assert_eq!(
+            var_unlock_line_with(&root, 4, "var-unbound", false),
+            "foilbird: /var not opened, code 4: state=absent reason=index-without-var; no diagnostics API (no TLS material without /var)"
+        );
+        assert_eq!(
+            var_unlock_line_with(&root, 4, "var-unbound", true),
+            "foilbird: /var not opened, code 4: state=absent reason=index-without-var; diagnostics API :7443 (mTLS)"
+        );
+        // denied anyway: the security tail, with or without TLS
+        for tls in [false, true] {
+            assert_eq!(
+                var_unlock_console(4, "unbound", "pcr12", None, &["pcr12-bind"], tls),
+                "foilbird: /var not opened, code 4: state=unbound reason=pcr12; security: no diagnostics API (untrusted boot inputs: pcr12-bind)"
+            );
+        }
+        // the decision: nothing denied, no TLS -> no API; an assessed entry with a node reason fails (reboot, rollback)
+        assert!(novar_allowed_with(&root, true) && !novar_allowed_with(&root, false));
+        assert!(no_var_stays_with(&root, true, true), "assessed, node reason, TLS: stays");
+        assert!(!no_var_stays_with(&root, true, false), "assessed, node reason, no TLS: fails");
+        assert!(no_var_stays_with(&root, false, false), "committed, no TLS: stays");
+        assert_eq!(no_var_decide_with(&root, true, false), Ok(false));
+        assert!(!root.join(NO_BLESS_FLAG).exists(), "no flag when it fails");
+        assert_eq!(no_var_decide_with(&root, false, false), Ok(true));
+        // TLS without /var: the product never, a lab build only with agent.tls-cert of the ESP bridge
+        assert!(!novar_tls(&root));
+        fs::create_dir_all(root.join("boot/loader/foilbird")).unwrap();
+        fs::write(root.join("boot/loader/foilbird/agent.tls-cert"), b"x").unwrap();
+        assert_eq!(novar_tls(&root), cfg!(feature = "esp-bridge-tls"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// boot-check without /var: a committed entry always stays; an assessed one only for a node reason with the
+    /// diagnostics API allowed; release reasons, no verdict, another boot, or the API denied -> fail (reboot).
+    #[test]
+    fn no_var_stays_by_reason() {
+        use super::{no_var_decide_with, no_var_stays_with, NO_BLESS_FLAG};
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("foil-novarstay-{}", std::process::id()));
+        let set = |bind: Option<&str>, pcr: Option<&str>| {
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(root.join("proc/sys/kernel/random")).unwrap();
+            fs::create_dir_all(root.join("run/foilbird")).unwrap();
+            fs::write(root.join("proc/sys/kernel/random/boot_id"), b"b1\n").unwrap();
+            fs::create_dir_all(root.join("sys/firmware/efi/efivars")).unwrap();
+            fs::write(root.join(super::SECUREBOOT_EFIVAR), [6u8, 0, 0, 0, 1]).unwrap();
+            if let Some(t) = bind {
+                fs::write(root.join("run/foilbird/var-bind"), t).unwrap();
+            }
+            if let Some(v) = pcr {
+                fs::create_dir_all(root.join("sys/class/tpm/tpm0/pcr-sha256")).unwrap();
+                fs::write(root.join("sys/class/tpm/tpm0/pcr-sha256/12"), v).unwrap();
+            }
+        };
+        let zero = "0".repeat(64);
+        let one = format!("{}01", "0".repeat(62));
+        let vb = |r: &str| format!("boot_id=b1\nbinding=unbound\nreason={r}\ndetail=x\n");
+        let flag = root.join(NO_BLESS_FLAG);
+        for r in ["index-without-var", "handle-in-use"] {
+            set(Some(&vb(r)), Some(&zero));
+            assert!(no_var_stays_with(&root, true, true), "assessed, node reason {r}");
+            assert!(no_var_stays_with(&root, false, true), "committed, {r}");
+            assert_eq!(no_var_decide_with(&root, false, true), Ok(true), "committed {r}");
+            assert!(!flag.exists(), "committed {r}: no flag");
+            assert_eq!(no_var_decide_with(&root, true, true), Ok(true), "assessed {r}");
+            assert!(flag.exists(), "assessed {r}: the no-bless flag is written");
+            set(Some(&vb(r)), Some(&one));
+            assert!(!no_var_stays_with(&root, true, true), "assessed, {r} but PCR 12 not zero: no API -> fail");
+            assert_eq!(no_var_decide_with(&root, true, true), Ok(false), "assessed {r}, PCR 12 not zero");
+            assert!(!flag.exists(), "assessed {r}, PCR 12 not zero: no flag");
+        }
+        for r in ["pcr12", "pcr-sig", "pcr-key", "tpm-nv", "content", "auth-policy", "device", ""] {
+            set(Some(&vb(r)), Some(&zero));
+            assert!(!no_var_stays_with(&root, true, true), "assessed, release or other reason '{r}'");
+            assert_eq!(no_var_decide_with(&root, true, true), Ok(false), "assessed '{r}'");
+            assert!(!flag.exists(), "assessed '{r}': no flag");
+            assert!(no_var_stays_with(&root, false, true), "committed, '{r}'");
+        }
+        for (what, bind) in [
+            ("no file", None),
+            ("bound, no token", Some("boot_id=b1\nbinding=bound\nopen=no-token\ndetail=x\n")),
+            ("node reason of another boot", Some("boot_id=b0\nbinding=unbound\nreason=no-tpm\ndetail=x\n")),
+        ] {
+            set(bind, Some(&zero));
+            assert!(!no_var_stays_with(&root, true, true), "assessed, {what}");
+            assert!(no_var_stays_with(&root, false, true), "committed, {what}");
+        }
+        // Secure Boot off: a node reason, but the API is denied for it -> an assessed entry fails (no flag), a
+        // committed one stays without the API, as for any reason
+        for r in ["sb-off", "sb-unknown", "sb-log"] {
+            set(Some(&vb(r)), Some(&zero));
+            assert!(super::VAR_NODE_REASONS.contains(&r), "{r} is a node reason");
+            assert!(!no_var_stays_with(&root, true, true), "assessed, {r}: API denied -> fail");
+            assert_eq!(no_var_decide_with(&root, true, true), Ok(false), "assessed {r}");
+            assert!(!flag.exists(), "assessed {r}: no flag");
+            assert!(no_var_stays_with(&root, false, true), "committed, {r}");
+        }
+        // Secure Boot not judged (r10, tc variant B): no longer node reasons, the API is denied (tpm-unknown-bind) -> an
+        // assessed entry fails (no flag), a committed one stays without the API
+        for r in ["no-tpm", "tpm-nv", "no-sha256-bank"] {
+            set(Some(&vb(r)), Some(&zero));
+            assert!(!super::VAR_NODE_REASONS.contains(&r), "{r} is not a node reason since r10");
+            assert!(!no_var_stays_with(&root, true, true), "assessed, {r}: API denied -> fail");
+            assert_eq!(no_var_decide_with(&root, true, true), Ok(false), "assessed {r}");
+            assert!(!flag.exists(), "assessed {r}: no flag");
+            assert!(no_var_stays_with(&root, false, true), "committed, {r}");
+        }
+        // the root of the boot (create_reason) counts with the current reason: both must be node reasons
+        for (what, bind, stays) in [
+            ("root pcr-sig, unlock no-index (cell B)", "boot_id=b1\ncreate_reason=pcr-sig\nbinding=unbound\nreason=no-index\ndetail=x\n", false),
+            ("root pcr-sig, unlock handle-in-use", "boot_id=b1\ncreate_reason=pcr-sig\nbinding=unbound\nreason=handle-in-use\ndetail=x\n", false),
+            ("root index-without-var = reason", "boot_id=b1\nvar=absent\ncreate_reason=index-without-var\nbinding=unbound\nreason=index-without-var\ndetail=x\n", true),
+            ("root handle-in-use, unlock index-without-var", "boot_id=b1\ncreate_reason=handle-in-use\nbinding=unbound\nreason=index-without-var\ndetail=x\n", true),
+            ("root no-tpm, unlock handle-in-use: API denied", "boot_id=b1\ncreate_reason=no-tpm\nbinding=unbound\nreason=handle-in-use\ndetail=x\n", false),
+            ("root handle-in-use, bound no token", "boot_id=b1\ncreate_reason=handle-in-use\nbinding=bound\nopen=no-token\ndetail=x\n", false),
+        ] {
+            set(Some(bind), Some(&zero));
+            assert_eq!(no_var_stays_with(&root, true, true), stays, "assessed, {what}");
+            assert!(no_var_stays_with(&root, false, true), "committed, {what}");
+        }
+        // a node reason with the efivar missing: the API is denied -> an assessed entry fails
+        set(Some(&vb("index-without-var")), Some(&zero));
+        fs::remove_file(root.join(super::SECUREBOOT_EFIVAR)).unwrap();
+        assert!(!no_var_stays_with(&root, true, true), "assessed, index-without-var but SecureBoot efivar missing -> fail");
+        // the flag cannot be written (a directory in its place): Err, the caller fails (reboots) instead of staying
+        set(Some(&vb("index-without-var")), Some(&zero));
+        fs::create_dir_all(&flag).unwrap();
+        assert!(no_var_decide_with(&root, true, true).is_err(), "flag not writable -> Err");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The units masked and the devices whose jobs are cancelled (names as systemd lists them), list-jobs and show
+    /// parsing, the lines.
+    #[test]
+    fn var_absent_units_and_parsing() {
+        use super::{jobs_of, load_and_fragment, var_absent_console, var_absent_unit_line, VAR_ABSENT_MASK, VAR_DEVICES};
+        assert_eq!(VAR_ABSENT_MASK, ["var.mount", "foil-var-unlock.service", "foil-var-plain-refused.service"]);
+        assert_eq!(VAR_DEVICES, [r"dev-disk-by\x2dpartlabel-var.device", r"dev-disk-foilbird-var\x2dfs.device"]);
+        let list = "12 dev-disk-by\\x2dpartlabel-var.device start running\n\
+                    13 var.mount start waiting\n\
+                    14 dev-disk-foilbird-var\\x2dfs.device start running\n\
+                    15 dev-disk-by\\x2dpartlabel-varx.device start running\n\
+                    x dev-disk-by\\x2dpartlabel-var.device start running\n\
+                    16\n";
+        assert_eq!(jobs_of(list, &VAR_DEVICES), ["12", "14"]);
+        assert!(jobs_of("", &VAR_DEVICES).is_empty());
+        assert_eq!(load_and_fragment("LoadState=masked\nFragmentPath=/run/systemd/system/var.mount\n"), ("masked".into(), "/run/systemd/system/var.mount".into()));
+        assert_eq!(load_and_fragment("FragmentPath=\nLoadState=loaded\n"), ("loaded".into(), String::new()));
+        assert_eq!(var_absent_unit_line("var.mount", "masked", "/dev/null"), "foilbird: no var partition: var.mount LoadState=masked FragmentPath=/dev/null");
+        assert_eq!(var_absent_unit_line("var.mount", "masked", ""), "foilbird: no var partition: var.mount LoadState=masked FragmentPath=-");
+        assert!(var_absent_console(&[]).ends_with("device jobs cancelled: none"));
+        assert!(var_absent_console(&["12".into(), "14".into()]).ends_with("device jobs cancelled: 12 14"));
+    }
+
     /// GetInfo.agent_sha256 and foilctl's client sha: the file's sha256; a file that cannot be read gives "", not a failure.
     #[test]
     fn sha256_of_a_file_or_empty() {
@@ -1577,6 +2819,15 @@ mod tests {
         }
         // info only
         assert_eq!(st("schema=1\nwiped_extra_slots=5\nremoved_tokens=4\n").0, Pass);
+        // T' of an open dbx update: one line, no alert, the status as without it
+        let (s, d) = st("schema=1\nduplicate_epoch_tokens=\ndbx_update_token=0\ndbx_update_step=written\n");
+        assert_eq!(s, Pass, "{d}");
+        assert!(d.contains("dbx update at step written: token 0 is the next PCR 7's token until the commit"), "{d}");
+        let (s, d) = st("schema=1\nduplicate_epoch_tokens=1\ndbx_update_token=0\ndbx_update_step=written\n");
+        assert!(s == Fail && d.contains("LUKS token 1 (second") && d.contains("token 0 is the next PCR 7's token"), "another duplicate stays CRITICAL: {d}");
+        let (s, d) = st("schema=1\ndbx_update_token=\ndbx_update_step=\n");
+        assert!(s == Pass && !d.contains("dbx update"), "{d}");
+        assert!(!st("schema=1\ndbx_update_token=0\ndbx_update_step=w\u{1b}[31m\n").1.contains('\u{1b}'));
         // unknown keys ignored; other schema or garbage -> WARN, nothing claimed
         assert_eq!(st("schema=1\nnew_key_from_m1=7\n").0, Pass);
         assert_eq!(st("schema=2\nunknown_tpm2_slots=3\n").0, Warn);
@@ -1585,6 +2836,222 @@ mod tests {
         // op is reduced to a safe character set
         assert!(!st("schema=1\nop=a\u{1b}[31mb\n").1.contains('\u{1b}'));
     }
+
+    /// var-selfenroll: the record of the early phase and what boot-check does with the result.
+    #[test]
+    fn var_selfenroll_record() {
+        use super::{selfenroll_status, SelfenrollDecision};
+        use CheckStatus::*;
+        let rec = |verdict: &str, reason: &str, sel: &str, added: &str| {
+            format!("schema=1\nboot_id=b1\nepoch=2\nverdict={verdict}\nreason={reason}\nopened_token=0\nown_tokens=0,3\nown_opens=3\nown_ours=0,3\nown_slot_opens=\nown_slot_shut=\nselfenroll={sel}\nadded_token={added}\n")
+        };
+        let st = |t: &str| selfenroll_status(Some(t.as_bytes()), "b1\n");
+        let class = |t: &str| st(t).1.split(": ").next().unwrap().to_string();
+        // a token of the booted epoch present or added
+        assert_eq!(st(&rec("ok", "", "present", "")), (Pass, "token of epoch 2 present".into()));
+        assert_eq!(st(&rec("ok", "", "added", "3")), (Pass, "token of epoch 2 added (token 3)".into()));
+        // refused: every refusal of the unit, the reason in the class
+        for r in ["own-tokens-limit", "enroll-failed", "added-not-opening", "no-opening-token"] {
+            let (s, d) = st(&rec("refused", r, "none", ""));
+            assert_eq!((s, class(&rec("refused", r, "none", ""))), (Fail, format!("refused:{r}")), "{d}");
+        }
+        // a refused verdict decides whatever else the record says
+        assert_eq!(class(&rec("refused", "enroll-failed", "present", "")), "refused:enroll-failed");
+        assert_eq!(class(&rec("refused", "", "none", "")), "refused:-");
+        // no record
+        assert_eq!(selfenroll_status(None, "b1").0, Fail);
+        assert!(selfenroll_status(None, "b1").1.starts_with("no-record: "));
+        // a record of another boot; this boot unknown
+        let other = rec("ok", "", "present", "").replace("boot_id=b1", "boot_id=b0");
+        assert_eq!((st(&other).0, class(&other)), (Fail, "other-boot".into()));
+        assert!(selfenroll_status(Some(rec("ok", "", "present", "").as_bytes()), "").1.starts_with("other-boot: "));
+        // inconsistent: verdict=ok without present/added (the unit never writes it), added without a number, schema, keys, bytes
+        for t in [
+            rec("ok", "", "none", ""),
+            rec("ok", "", "", ""),
+            rec("ok", "", "added", ""),
+            rec("ok", "", "added", "x"),
+            rec("maybe", "", "present", ""),
+            rec("ok", "", "present", "").replace("schema=1", "schema=2"),
+            rec("ok", "", "present", "").replace("epoch=2", "epoch=two"),
+            rec("ok", "", "present", "").replace("verdict=ok\n", ""),
+            rec("ok", "", "present", "").replace("added_token=\n", ""),
+            format!("{}selfenroll=present\n", rec("refused", "x", "none", "")),
+            format!("{}verdict=refused\n", rec("ok", "", "present", "")),
+            format!("{}garbage\n", rec("ok", "", "present", "")),
+        ] {
+            assert_eq!((st(&t).0, class(&t)), (Fail, "record-inconsistent".into()), "{t}");
+        }
+        assert_eq!(selfenroll_status(Some(b"schema=1\nboot_id=b1\xff\n"), "b1").1.split(": ").next(), Some("record-inconsistent"));
+        // unknown keys are ignored (new keys come without a schema change); a value reaches the detail reduced
+        assert_eq!(st(&format!("{}new_key=1\nnew_key=2\n", rec("ok", "", "present", ""))).0, Pass);
+        assert!(!st(&rec("refused", "a\u{1b}[31mb c", "none", "")).1.contains('\u{1b}'));
+        // boot-check: committed entry -> no reboot (exit 3), counted entry -> fail (FailureAction=reboot, rollback)
+        let d = super::selfenroll_decide;
+        assert_eq!(d(false, Fail, false), SelfenrollDecision::NoReboot, "committed + refused / no-record");
+        assert_eq!(d(true, Fail, false), SelfenrollDecision::Fail, "counted + refused");
+        assert_eq!(d(true, Pass, false), SelfenrollDecision::Pass, "counted + ok");
+        assert_eq!(d(false, Pass, false), SelfenrollDecision::Pass, "committed + ok");
+        // another hard failure in the same boot keeps its reboot, committed or not
+        assert_eq!(d(false, Fail, true), SelfenrollDecision::Fail, "committed + refused + usr-verity");
+        assert_eq!(d(true, Fail, true), SelfenrollDecision::Fail, "counted + refused + gpu");
+    }
+
+    /// var-selfenroll where foil-var-selfenroll.service runs (encrypted var, mounted) by a fixture root: link yes/no x /var from
+    /// the mapper / plain / LUKS2 by dm uuid; and the record file itself.
+    #[test]
+    fn var_selfenroll_applies() {
+        use super::selfenroll_check_in;
+        use std::fs;
+        use CheckStatus::*;
+        let root = std::env::temp_dir().join(format!("foil-selfenroll-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("proc/sys/kernel/random")).unwrap();
+        fs::write(root.join("proc/sys/kernel/random/boot_id"), b"b1\n").unwrap();
+        let link = |on: bool| {
+            let l = root.join("dev/disk/foilbird/var-luks");
+            let _ = fs::remove_file(&l);
+            if on {
+                fs::create_dir_all(l.parent().unwrap()).unwrap();
+                std::os::unix::fs::symlink("../../vda3", &l).unwrap();
+            }
+        };
+        let rec = |t: Option<&str>| {
+            let f = root.join(super::VAR_EARLY_REPORT);
+            let _ = fs::remove_file(&f);
+            if let Some(t) = t {
+                fs::create_dir_all(f.parent().unwrap()).unwrap();
+                fs::write(f, t).unwrap();
+            }
+        };
+        let ok = "schema=1\nboot_id=b1\nepoch=1\nverdict=ok\nreason=\nselfenroll=present\nadded_token=\n";
+        let class = |v: Option<(&str, Option<&str>)>| {
+            let (s, d) = selfenroll_check_in(&root, v);
+            (s, d.split(": ").next().unwrap().to_string())
+        };
+        let marker = |on: bool| {
+            let m = root.join(super::LAB_PLAIN_VAR);
+            let _ = fs::remove_file(&m);
+            if on {
+                fs::create_dir_all(m.parent().unwrap()).unwrap();
+                fs::write(&m, b"lab\n").unwrap();
+            }
+        };
+        let mapper = Some(("/dev/mapper/var", Some("CRYPT-LUKS2-0123-var")));
+        let plain = Some(("/dev/vda3", None));
+        // a lab build with the plain /var allowance: /var not mounted -> n/a whatever else
+        marker(true);
+        link(true);
+        rec(None);
+        assert_eq!(class(None), (Pass, "n/a".into()));
+        // lab, no link, plain /var -> n/a (a dangling link counts as one: the unit's condition follows it, the check is stricter)
+        link(false);
+        assert_eq!(class(plain), (Pass, "n/a".into()));
+        assert_eq!(class(Some(("/dev/vda3", Some("")))), (Pass, "n/a".into()));
+        // lab, LUKS2 /var: checked as in a product image
+        assert_eq!(class(mapper), (Fail, "no-record".into()));
+        // a product image (no allowance) declares an encrypted /var: no /var, or a /var with no sign of LUKS2, fails
+        marker(false);
+        assert_eq!(class(None), (Fail, "no-var".into()));
+        assert_eq!(class(plain), (Fail, "not-luks".into()));
+        assert_eq!(class(Some(("/dev/vda3", Some("")))), (Fail, "not-luks".into()));
+        assert_eq!(class(Some(("/dev/dm-0", Some("CRYPT-VERITY-0123-var")))), (Fail, "not-luks".into()));
+        // no link but /var from the mapper or from a LUKS2 dm device (the agent units run with PrivateDevices=yes)
+        assert_eq!(class(mapper), (Fail, "no-record".into()));
+        assert_eq!(class(Some(("/dev/dm-0", Some("CRYPT-LUKS2-0123-var")))), (Fail, "no-record".into()));
+        assert_eq!(class(Some(("/dev/mapper/var", None))), (Fail, "no-record".into()));
+        // link, any source: the record decides
+        link(true);
+        assert_eq!(class(plain), (Fail, "no-record".into()));
+        rec(Some(ok));
+        assert_eq!(class(plain).0, Pass);
+        assert_eq!(class(mapper).0, Pass);
+        link(false);
+        assert_eq!(class(mapper).0, Pass);
+        rec(Some(ok.replace("boot_id=b1", "boot_id=b0").as_str()));
+        assert_eq!(class(mapper), (Fail, "other-boot".into()));
+        // unreadable record (a directory) -> record-inconsistent
+        rec(None);
+        fs::create_dir_all(root.join(super::VAR_EARLY_REPORT)).unwrap();
+        assert_eq!(class(mapper), (Fail, "record-inconsistent".into()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The details of the two image failures are fixed and carry none of the strings the console matchers of a node
+    /// without /var look for (they count the console lines of the unlock path, not of boot-check).
+    #[test]
+    fn var_selfenroll_image_details() {
+        use super::selfenroll_check_in;
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("foil-selfenrolldetail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let novar = selfenroll_check_in(&root, None);
+        let plain = selfenroll_check_in(&root, Some(("/dev/vda3", None)));
+        assert_eq!(
+            novar,
+            (CheckStatus::Fail, "no-var: the image declares an encrypted /var (repart.d/30-var.conf Encrypt=tpm2), /var is not mounted".into())
+        );
+        assert_eq!(
+            plain,
+            (CheckStatus::Fail, "not-luks: the image declares an encrypted /var (repart.d/30-var.conf Encrypt=tpm2), /var from /dev/vda3 is not LUKS2".into())
+        );
+        for d in [&novar.1, &plain.1] {
+            for m in ["foilbird: /var not opened, code ", "no TPM2 token opened", "Failed to unseal", "foil-var-unlock.service: ", "foil-var-bind: ", "NV index"] {
+                assert!(!d.contains(m), "{d} contains {m}");
+            }
+        }
+        let m = root.join(super::LAB_PLAIN_VAR);
+        fs::create_dir_all(m.parent().unwrap()).unwrap();
+        fs::write(&m, b"lab\n").unwrap();
+        assert_eq!(selfenroll_check_in(&root, Some(("/dev/vda3", None))), (CheckStatus::Pass, "n/a: lab plain /var (lab-plain-var)".into()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// /var as the agent sees it on a LUKS2 node (PrivateDevices=yes: no /dev/disk link): the mountinfo line of /var and the
+    /// dm uuid of its device under /sys tell LUKS2, so a product image does not fail not-luks there (no record -> no-record).
+    /// The parser's traps: 0, 1 or 2 optional fields before "-", an escaped space (\040) in a mount point, /var not the
+    /// last line, /var mounted over /var (the last one counts).
+    #[test]
+    fn var_selfenroll_luks_from_mountinfo() {
+        use super::{mountinfo_from, selfenroll_check_in, var_source_in};
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("foil-selfenrollmi-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("sys/dev/block/253:2/dm")).unwrap();
+        fs::write(root.join("sys/dev/block/253:2/dm/uuid"), "CRYPT-LUKS2-6c0bb06e0a1c4b2e9a7d3f1e2c5b8a90-var\n").unwrap();
+        let class = |text: &str| {
+            let var = var_source_in(&root, &mountinfo_from(text));
+            let (st, d) = selfenroll_check_in(&root, var.as_ref().map(|(s, u)| (s.as_str(), u.as_deref())));
+            (st, d.split(": ").next().unwrap().to_string(), var)
+        };
+        let luks = Some(("/dev/mapper/var".to_string(), Some("CRYPT-LUKS2-6c0bb06e0a1c4b2e9a7d3f1e2c5b8a90-var".to_string())));
+        // /var from the opened device with 0, 1 and 2 optional fields, between the real lines, not the last line
+        for opt in ["", "shared:12 ", "shared:12 master:3 "] {
+            let v = format!("31 201 253:2 / /var rw,nosuid,nodev,relatime {opt}- ext4 /dev/mapper/var rw\n");
+            let text = format!("{MI_REAL_2}{MI_REAL_0}{v}{MI_REAL_1}{MI_SPACE}");
+            assert_eq!(class(&text), (CheckStatus::Fail, "no-record".into(), luks.clone()), "{opt}");
+        }
+        // /var over /var: the last line counts, whichever it is
+        let plain = "30 201 8:3 / /var rw,relatime - ext4 /dev/vda3 rw\n";
+        let opened = "31 30 253:2 / /var rw,nosuid,nodev,relatime shared:12 master:3 - ext4 /dev/mapper/var rw\n";
+        assert_eq!(class(&format!("{MI_REAL_2}{plain}{opened}{MI_REAL_1}")).2, luks);
+        let (st, c, v) = class(&format!("{MI_REAL_2}{opened}{plain}{MI_REAL_1}"));
+        assert_eq!((st, c.as_str(), v), (CheckStatus::Fail, "not-luks", Some(("/dev/vda3".to_string(), None))));
+        // a mount point with an escaped space that starts with /var is not /var: no /var
+        let (st, c, v) = class(&format!("{MI_REAL_2}{MI_SPACE}{MI_REAL_0}"));
+        assert_eq!((st, c.as_str(), v), (CheckStatus::Fail, "no-var", None));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Lines of real mountinfo files, byte for byte (one Ubuntu host, 2026-12-02): 2 optional fields from
+    /// /proc/<pid>/mountinfo of polkitd (a sandboxed service), 0 from that of postgres in a container, 1 from
+    /// /proc/self/mountinfo of a shell.
+    const MI_REAL_2: &str = "201 46 8:1 / / ro,nosuid,relatime shared:20 master:1 - ext4 /dev/sda1 rw\n";
+    const MI_REAL_0: &str = "508 506 0:78 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n";
+    const MI_REAL_1: &str = "24 30 0:22 / /sys rw,nosuid,nodev,noexec,relatime shared:7 - sysfs sysfs rw\n";
+    /// A mount at "/var old": the kernel writes the space as \040.
+    const MI_SPACE: &str = "40 201 8:5 / /var\\040old rw,relatime shared:30 - ext4 /dev/vda5 rw\n";
 
     #[test]
     fn host_addresses_from_proc() {
@@ -1738,6 +3205,137 @@ mod tests {
         assert_eq!(var_protection_from(&mi, |_| Some("CRYPT-VERITY-x".into())), VarProtection::Other);
         assert_eq!(var_protection_from(&mi, |_| None), VarProtection::None);
         assert_eq!(var_protection_from(&[], |_| None), VarProtection::Unspecified);
+    }
+
+    /// The state of a record: none, of another boot (no fields), of this boot (fields, "" for a missing key, error
+    /// verdict reported as written), invalid with its reason; the first line of a key, the key whole, trimmed, capped.
+    #[test]
+    fn var_record_states() {
+        const KEYS: [&str; 4] = ["boot_id", "verdict", "reason", "token_id"];
+        let keys = KEYS;
+        fn one(t: &[u8], now: Option<&str>) -> Record {
+            record_fields(Some(t), now, Some("1"), &KEYS)
+        }
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let bad = |why: &str| -> Record { (RecordState::Invalid, why.to_string(), vec![]) };
+        assert_eq!(record_fields(None, Some("b1"), Some("1"), &keys), (RecordState::Absent, String::new(), vec![]));
+        assert_eq!(one(b"schema=1\nboot_id=b0\nverdict=refused\n", Some("b1\n")), (RecordState::OtherBoot, String::new(), vec![]));
+        assert_eq!(
+            one(b"schema=1\nboot_id=b1\nverdict=refused\nreason=pcrsig-nomatch\ntoken_id=2\n", Some("b1\n")),
+            (RecordState::Present, String::new(), s(&["b1", "refused", "pcrsig-nomatch", "2"]))
+        );
+        // verdict=error is a record, not an absent one; a missing key is ""
+        assert_eq!(
+            one(b"schema=1\nboot_id=b1\nverdict=error\nreason=no-token\n", Some("b1")),
+            (RecordState::Present, String::new(), s(&["b1", "error", "no-token", ""]))
+        );
+        // a key is matched whole (token_id_x is not token_id); unknown keys are ignored
+        assert_eq!(
+            one(b"schema=1\nboot_id= b1 \nverdict=opens\ntoken_id_x=9\nreason=\nnewer=1\n", Some("b1")),
+            (RecordState::Present, String::new(), s(&["b1", "opens", "", ""]))
+        );
+        // a key read here on two lines is INVALID (no "first line wins"), also boot_id and schema, also an empty value;
+        // a duplicate of a key not read is ignored
+        assert_eq!(one(b"schema=1\nboot_id=b1\nverdict=opens\nverdict=refused\n", Some("b1")), bad("duplicate: verdict"));
+        assert_eq!(one(b"schema=1\nboot_id=b1\nboot_id=b1\n", Some("b1")), bad("duplicate: boot_id"));
+        assert_eq!(one(b"schema=1\nschema=1\nboot_id=b1\n", Some("b1")), bad("duplicate: schema"));
+        assert_eq!(one(b"schema=1\nboot_id=b1\ntoken_id=\ntoken_id=2\n", Some("b1")), bad("duplicate: token_id"));
+        assert_eq!(one(b"schema=1\nboot_id=b1\ndetail=a\ndetail=b\n", Some("b1")).0, RecordState::Present);
+        // a duplicate in a stale record is still INVALID (checked before the boot)
+        assert_eq!(one(b"schema=1\nboot_id=b0\nreason=x\nreason=y\n", Some("b1")), bad("duplicate: reason"));
+        assert_eq!(one(b"schema=1\nverdict=refused\n", Some("b1")), bad("no boot_id"));
+        assert_eq!(one(b"schema=1\nboot_id=\n", Some("b1")), bad("no boot_id"));
+        assert_eq!(one(b"schema=2\nboot_id=b1\n", Some("b1")), bad("schema 2"));
+        assert_eq!(one(b"boot_id=b1\n", Some("b1")), bad("schema none"));
+        assert_eq!(one(b"schema=1\nboot_id=b1\n", None), bad("node boot_id unreadable"));
+        assert_eq!(one(b"schema=1\nboot_id=b1\n", Some(" \n")), bad("node boot_id unreadable"));
+        // a line read here that is not UTF-8: INVALID with its key, nothing replaced; a line not read is not checked
+        assert_eq!(one(b"schema=1\nboot_id=b1\nverdict=\xff\n", Some("b1")), bad("not utf-8: verdict"));
+        assert_eq!(one(b"schema=1\nboot_id=b1\xc3\n", Some("b1")), bad("not utf-8: boot_id"));
+        assert_eq!(one(b"schema=\xff\nboot_id=b1\n", Some("b1")), bad("not utf-8: schema"));
+        assert_eq!(
+            one(b"schema=1\nboot_id=b1\ndetail=on \xff\xfe disk\nverdict=refused\n", Some("b1")),
+            (RecordState::Present, String::new(), s(&["b1", "refused", "", ""]))
+        );
+        assert_eq!(record_fields(Some(b"boot_id=b1\nverdict=ok\n"), Some("b1"), None, &keys).0, RecordState::Present);
+        // a two-byte character across the cap is dropped whole
+        let long = format!("schema=1\nboot_id=b1\nreason={}\u{e9}\n", "a".repeat(RECORD_VALUE_MAX - 1));
+        let (st, why, v) = one(long.as_bytes(), Some("b1"));
+        assert_eq!((st, why.as_str()), (RecordState::Present, ""));
+        assert_eq!(v[2], "a".repeat(RECORD_VALUE_MAX - 1));
+    }
+
+    /// GetHealth var_protection under a root: no files (ABSENT), both records of this boot, stale ones, a record that
+    /// cannot be read (INVALID with the read error) and one that is not UTF-8.
+    #[test]
+    fn var_protection_records_of_root() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("foil-varrecords-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("proc/sys/kernel/random")).unwrap();
+        fs::create_dir_all(root.join("run/foilbird/var-epoch")).unwrap();
+        fs::write(root.join("proc/sys/kernel/random/boot_id"), "b1\n").unwrap();
+        let r = var_protection_records(&root);
+        assert_eq!((r.runtime_state, r.bind_state), (RecordState::Absent as i32, RecordState::Absent as i32));
+        assert_eq!((r.runtime_error.as_str(), r.bind_error.as_str()), ("", ""));
+        assert!(r.runtime.is_none() && r.bind.is_none());
+        fs::write(
+            root.join(VAR_RUNTIME_REPORT),
+            "schema=1\nboot_id=b1\nverdict=refused\nreason=pcrsig-nomatch\ntoken_id=2\ntoken_key_epoch=2\ntoken_in_header=yes\n\
+             token_ours=yes\nopened_by_this_token=yes\nprobe_rc=1\nprobe_err=Failed to unseal secret using TPM2: No such device or address\n",
+        )
+        .unwrap();
+        fs::write(root.join(VAR_BIND_REPORT), format!("boot_id=b1\nbinding=bound\nopened_token=2\nopened_key={}\n", "ab".repeat(32))).unwrap();
+        let r = var_protection_records(&root);
+        assert_eq!((r.runtime_state, r.runtime_error.as_str()), (RecordState::Present as i32, ""));
+        assert_eq!(
+            r.runtime,
+            Some(VarRuntimeRecord {
+                boot_id: "b1".into(),
+                verdict: "refused".into(),
+                reason: "pcrsig-nomatch".into(),
+                token_id: "2".into(),
+                token_key_epoch: "2".into(),
+                token_in_header: "yes".into(),
+                token_ours: "yes".into(),
+                opened_by_this_token: "yes".into(),
+                probe_rc: "1".into(),
+                probe_err: "Failed to unseal secret using TPM2: No such device or address".into(),
+            })
+        );
+        assert_eq!((r.bind_state, r.bind_error.as_str()), (RecordState::Present as i32, ""));
+        assert_eq!(r.bind, Some(VarBindRecord { boot_id: "b1".into(), opened_token: "2".into(), opened_key: "ab".repeat(32) }));
+        // next boot: both records stale until their writers run again
+        fs::write(root.join("proc/sys/kernel/random/boot_id"), "b2\n").unwrap();
+        let r = var_protection_records(&root);
+        assert_eq!((r.runtime_state, r.bind_state), (RecordState::OtherBoot as i32, RecordState::OtherBoot as i32));
+        assert_eq!((r.runtime_error.as_str(), r.bind_error.as_str()), ("", ""));
+        assert!(r.runtime.is_none() && r.bind.is_none());
+        // a record that cannot be read is INVALID with the read error, not ABSENT (here a directory in its place, EISDIR)
+        fs::remove_file(root.join(VAR_RUNTIME_REPORT)).unwrap();
+        fs::create_dir(root.join(VAR_RUNTIME_REPORT)).unwrap();
+        // a var-bind record with a key that is not UTF-8
+        fs::write(root.join(VAR_BIND_REPORT), b"boot_id=b2\nopened_key=\xc3\n").unwrap();
+        let r = var_protection_records(&root);
+        assert_eq!(r.runtime_state, RecordState::Invalid as i32);
+        assert!(r.runtime_error.starts_with("read: ") && r.runtime_error.ends_with("(os error 21)"), "{}", r.runtime_error);
+        assert_eq!((r.bind_state, r.bind_error.as_str()), (RecordState::Invalid as i32, "not utf-8: opened_key"));
+        assert!(r.runtime.is_none() && r.bind.is_none());
+        // a free-text detail= that is not UTF-8 does not hide the fields
+        fs::write(root.join(VAR_BIND_REPORT), b"boot_id=b2\nopened_token=1\ndetail=part \xff\nopened_key=cd\n").unwrap();
+        let r = var_protection_records(&root);
+        assert_eq!((r.bind_state, r.bind_error.as_str()), (RecordState::Present as i32, ""));
+        assert_eq!(r.bind, Some(VarBindRecord { boot_id: "b2".into(), opened_token: "1".into(), opened_key: "cd".into() }));
+        // a partition name with a key line in it, as foil-var-bind writes it (\xHH on the detail line), changes nothing;
+        // the same name written raw (a new line opened_token=7) is a duplicate: INVALID, not token 7
+        fs::write(root.join(VAR_BIND_REPORT), b"boot_id=b2\nopened_token=2\nopened_key=cd\ndetail=on va\\x0aopened_token=7\\xff\n").unwrap();
+        let r = var_protection_records(&root);
+        assert_eq!((r.bind_state, r.bind_error.as_str()), (RecordState::Present as i32, ""));
+        assert_eq!(r.bind.map(|b| b.opened_token), Some("2".into()));
+        fs::write(root.join(VAR_BIND_REPORT), b"boot_id=b2\nopened_token=2\nopened_key=cd\ndetail=on va\nopened_token=7\xff\n").unwrap();
+        let r = var_protection_records(&root);
+        assert_eq!((r.bind_state, r.bind_error.as_str(), r.bind), (RecordState::Invalid as i32, "duplicate: opened_token", None));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

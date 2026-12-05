@@ -1,0 +1,15 @@
+Package: foilbird-boot-efi
+Version: @FOIL_VERSION@
+Architecture: amd64
+Maintainer: The Foilbird Authors <noreply@foilbird.invalid>
+Installed-Size: @INSTALLED_SIZE@
+Depends: systemd-boot-efi (= @DEBIAN_VERSION@)
+Section: admin
+Priority: optional
+Description: patched systemd-stub and systemd-boot EFI binaries
+ linuxx64.efi.stub and systemd-bootx64.efi built from the Debian systemd
+ source @DEBIAN_VERSION@ with the Foilbird patches (see copyright). Under
+ Secure Boot the stub accepts no boot input the signed UKI does not cover.
+ .
+ The two files of systemd-boot-efi @DEBIAN_VERSION@ are diverted to
+ <path>.distrib.

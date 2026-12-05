@@ -21,13 +21,15 @@ dictionary scan reads them:
               (an ambiguous short id counts); the history must be present in --repo (CI fetches it without trees)
   traces      no internal process ids (case-sensitive, as words): a session or milestone name M<n>[.<n>] (also M<n>-<id>),
               a lab file prefix m<n>-, a marker M<n>-<UPPER>, an acceptance id A<n>[a-z], a question id Q<n>[a-z], a
-              tracker reference "backlog <n>", a document part "Part <X>", a plan item R<n>/O<n>/RC<n>/P<n>/B<n> [a-z] or a goal's try o<n>-try, or the name of the
+              tracker reference "backlog <n>", a document part "Part <X>", a plan item R<n>/O<n>/RC<n>/P<n>/B<n> [a-z] or a goal's try o<n>-try, a decision id
+              N<n>/D<n> [a-z] or C-B<n> [a-z], or the name of the
               internal design document (the three letters of a request for comments) without an IETF number after
               it: a section sign, "the …", "…-0007", "… 2" are internal; an IETF number has 3+ digits without a
               leading zero ("… 5737", "…1918"), and "…-compliant" is plain text ("-" before it is an option
               or a range: -O2, A-Z0). TRACE_ALLOW below names
-              the exceptions, one token per row with its reason (a hardware model, not an id); the patterns themselves
-              are never loosened
+              the exceptions, one token per row with its reason (a hardware model, not an id), and TRACE_ALLOW_PATH
+              the exceptions of one file, one (path, kind) per row with its reason: N<n> only in
+              images/debian/tools/apt-pin-test.py (its probe names); the patterns themselves are never loosened
   test-ids    every test id T<n>[a-z] in the tree is defined in tests/README.md: a table row "| T<n> | <description> |"
               (the id in the first cell, a non-empty second cell); an id used but not defined fails
   z-ids       every deferred item Z<n>[a-z] in the tree names a row "| Z<n> | <description> |" of the table of ONE
@@ -41,8 +43,9 @@ dictionary scan reads them:
               names that look like domains (must pass),
               an own name, the id of a commit of --repo, one line per trace pattern; each must be found, and the
               allowed cases (and the trace negatives: TPM2, LUKS2, an M.2 SSD, x86-64, q35, A100, R&D, IETF numbers, RAID1,
-              O_DIRECT, -O2, rc=, P-states, zstd -19, PCIe, [A-Z0-9], base32, P0, B2B, hex) must
-              pass; a test id or Z-id used but not defined (or defined without a description, or its row removed) must
+              O_DIRECT, -O2, rc=, P-states, zstd -19, PCIe, [A-Z0-9], base32, P0, B2B, hex, 0x-hex, .D<n>, ND<n>,
+              D3cold, C-states) must pass, N<n> in apt-pin-test.py must pass and in another file fail, D<n> and C-B<n>
+              in apt-pin-test.py must fail; a test id or Z-id used but not defined (or defined without a description, or its row removed) must
               be found
 Matches are printed masked (the first two characters and the length), never in full; trace ids (not secrets) in full.
 Last line: "OSS-GATE PASS|FAIL ..."; exit 0 PASS, 1 FAIL, 2 bad input.
@@ -89,6 +92,8 @@ TRACES = [
     ("plan", re.compile(r"(?<![0-9A-Za-z_.-])(?:RC|[ROPB])[0-9]+[a-z]?" + _E)),
     ("plan", re.compile(_B + r"o[0-9]+-try")),
     ("plan", re.compile(r"(?<![0-9A-Za-z_])R[F]C(?![A-Za-z0-9_])(?! ?[1-9][0-9]{2,})(?!-compliant)")),
+    ("decision", re.compile(_B + r"[ND][0-9]+[a-z]?" + _E)),
+    ("decision", re.compile(r"(?<![0-9A-Za-z_.-])C-B[0-9]+[a-z]?" + _E)),
 ]
 # Test ids (the harness and CI print them) are no trace, but each one used must be defined in TEST_IDS_DOC.
 # "-T0" is an option (xz), "$T0" / "T0=" a shell variable: neither is a test id.
@@ -105,6 +110,12 @@ Z_ADR_REF = re.compile(r"(?<![0-9A-Za-z_])(?:ADR|decision)\s+(0[0-9]{3})(?![0-9]
 TRACE_ALLOW = [
     ("A100", "NVIDIA A100 GPU model (hardware), not an acceptance id"),
     ("P0", "the positive probe of images/debian/tools/apt-pin-test.py (P0 and N<n>), printed by the tool and matched by CI"),
+]
+# (path, kind, token shape, reason): a token of that shape is no process id in exactly that file. Never a directory, never
+# another shape of the same pattern (D<n>, C-B<n> stay ids there).
+TRACE_ALLOW_PATH = [
+    ("images/debian/tools/apt-pin-test.py", "decision", re.compile(r"N[0-9]+"),
+     "the negative probes N<n> of the tool (with P0), its own names printed in its output; not decision ids"),
 ]
 
 
@@ -234,10 +245,11 @@ def trace_rule(files):
     allow = {t for t, _ in TRACE_ALLOW}
     hits, allowed = [], 0
     for path, text in sorted(files.items()):
+        by_path = [(k, shape) for p, k, shape, _ in TRACE_ALLOW_PATH if p == path]
         for n, line in enumerate(text.split("\n"), 1):
             for kind, pat in TRACES:
                 for m in pat.finditer(line):
-                    if m.group(0) in allow:
+                    if m.group(0) in allow or any(k == kind and shape.fullmatch(m.group(0)) for k, shape in by_path):
                         allowed += 1
                         continue
                     hits.append(("%s:%d" % (path, n), kind, m.group(0)))
@@ -327,14 +339,24 @@ def selftest(repo):
     d = "7"
     planted = ["session M%s here" % d, "notes of M%s.2" % d, "unit m%s-probe.service" % d, "marker M%s-PROBE" % d,
                "(A%sb) check" % d, "see Q%s%sa" % (d, d), "fixed in back" + "log 4%s" % d, "Part %s of the plan" % "C",
-               "plan item R%sb" % d, "goal O%s" % d, "on RC%s" % d, "layer P%s" % d, "audit B%sa" % d, "branch ci/o%s-try-1" % d, "tag o%s-try-*" % d, "see the R" + "FC section 4", "gateway R" + "FC-000%s" % d]
+               "plan item R%sb" % d, "goal O%s" % d, "on RC%s" % d, "layer P%s" % d, "audit B%sa" % d, "branch ci/o%s-try-1" % d, "tag o%s-try-*" % d, "see the R" + "FC section 4", "gateway R" + "FC-000%s" % d,
+               "as decided in N%s" % d, "(D%sb) applies" % d, "check C-B%s" % d]
     hits, _ = trace_rule({"docs/p%d.md" % i: t for i, t in enumerate(planted)})
     found = sorted({h[0].split(":")[0] for h in hits})
-    expect("process ids (session, M.N, m-prefix, marker, acceptance, question, backlog, part, plan)",
+    expect("process ids (session, M.N, m-prefix, marker, acceptance, question, backlog, part, plan, decision N, D, C-B)",
            found == sorted("docs/p%d.md" % i for i in range(len(planted))))
-    neg = "TPM2 LUKS2 an M.2 SSD x86-64 -machine q35 SHA256SUMS nvme0n1 HM2 part B of it on the A100 RFC 5737 R&D RAID1 O_DIRECT gcc -O2 -O3 rc=1 P-states C-states zstd -19 PCIe [A-Z0-9] MZXW6Z2B probe P0 B2B 4CB 8793 proto2-try logo3-try foo2 c0ffee02 RFC 8446 RFC1918 RFC-compliant RFCs RFC 1123"
+    neg = "TPM2 LUKS2 an M.2 SSD x86-64 -machine q35 SHA256SUMS nvme0n1 HM2 part B of it on the A100 RFC 5737 R&D RAID1 O_DIRECT gcc -O2 -O3 rc=1 P-states C-states zstd -19 PCIe [A-Z0-9] MZXW6Z2B probe P0 B2B 4CB 8793 proto2-try logo3-try foo2 c0ffee02 RFC 8446 RFC1918 RFC-compliant RFCs RFC 1123 0xD%s 0x%sN%s x.D%s ND%s D3cold N-way C-B-tree" % (d, d, d, d, d)
     hits, allowed = trace_rule({"docs/n.md": neg + " deferred Z%s (a Z-id, no trace)" % d})
     expect("trace negatives and the allowed A100, P0; a Z-id is no trace", hits == [] and allowed == 2)
+    apt = TRACE_ALLOW_PATH[0][0]
+    hits, allowed = trace_rule({apt: "probe(\"N%s\", False) N%s-stale" % (d, d)})
+    expect("N<n> in %s: allowed by TRACE_ALLOW_PATH" % apt, hits == [] and allowed == 2)
+    hits, _ = trace_rule({"images/debian/tools/apt-pin.py": "probe N%s" % d, apt + ".orig": "N%s" % d})
+    expect("N<n> in another file (a sibling, a longer name): an id", sorted(h[0] for h in hits)
+           == ["images/debian/tools/apt-pin-test.py.orig:1", "images/debian/tools/apt-pin.py:1"])
+    hits, _ = trace_rule({apt: "D%s and C-B%s" % (d, d)})
+    expect("D<n> and C-B<n> in %s: ids (the allow is N<n> only)" % apt,
+           sorted(h[2] for h in hits) == sorted(["D%s" % d, "C-B%s" % d]))
     t = lambda k: "T%s%s" % (d, k)   # test ids built at run time as well
     doc = "| %s | a defined test |\n| %s |  |\n" % (t("a"), t("b"))
     bad, defined = test_id_rule({TEST_IDS_DOC: doc, "s.sh": "run %s, %s and %s" % (t("a"), t("b"), t("c")),
@@ -417,7 +439,7 @@ def main():
     for _, kind, _ in thits:
         kinds[kind] = kinds.get(kind, 0) + 1
     print("%s traces: %d ids (%s), %d allowed by TRACE_ALLOW (%s)" % ("FAIL" if thits else "PASS", len(thits),
-          ", ".join("%s=%d" % kv for kv in sorted(kinds.items())) or "none", tallowed, ", ".join(t for t, _ in TRACE_ALLOW)))
+          ", ".join("%s=%d" % kv for kv in sorted(kinds.items())) or "none", tallowed, ", ".join([t for t, _ in TRACE_ALLOW] + ["%s %s" % (p, s.pattern) for p, _, s, _ in TRACE_ALLOW_PATH])))
     fail |= bool(thits)
     tbad, tdef = test_id_rule(files)
     for where, tid in tbad:

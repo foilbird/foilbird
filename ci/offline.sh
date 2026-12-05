@@ -25,6 +25,18 @@ B=$T/bundle; NS=$T/netns
 V=${NL_OFFLINE_VARIANT:-cp}
 case $V in cp|gpu) ;; *) echo "offline.sh: NL_OFFLINE_VARIANT [$V]: cp or gpu" >&2; exit 2 ;; esac
 fail() { echo "OFFLINE FAIL ($1): $2" | tee -a "$SUM"; exit 1; }
+# the release of the online build A (ci/run-stage.sh): release 5, the first one of PCR key epoch 2, key pcr-e2; the probe
+# builds and the offline build B are the same release
+REL=(--version 5 --epoch 2 --min-version 5 --pcr pcr-e2)
+# relhist <dir>: a new empty first dbx history of the release (ci/release-history.sh first; its line in RH) and the
+# history arguments of build-all.sh in HIST, as ci/run-stage.sh gives A: B and the probe builds get the same inputs
+relhist() {
+  RH=$("$top/ci/release-history.sh" first "$1") || fail build "ci/release-history.sh first $1"
+  HIST=(--secureboot-history "$1" --secureboot-history-prev none --first-history --secureboot-boot-rows)
+}
+# the whole build log in the job log, folded (the same two helpers as ci/run-stage.sh; CI_LOG_GROUPS is exported)
+group_start() { if [ "${CI_LOG_GROUPS:-}" = github ]; then echo "::group::$*"; else echo "----- $*"; fi; }
+group_end() { if [ "${CI_LOG_GROUPS:-}" = github ]; then echo "::endgroup::"; else echo "----- end"; fi; }
 # failtail <log> <step> <reason>: the last 20 non-empty lines of a step's log into the job log, then OFFLINE FAIL with
 # the reason and the log's last non-empty line (a log that ends with an empty line, or an empty one, gave an empty reason:
 # G8 alpha3 job 18, "offline-inputs.sh fetch: ")
@@ -67,9 +79,10 @@ tools_offline() {
   say "tools container $DK_OFF: --network none ($(docker inspect -f '{{.HostConfig.NetworkMode}}' "$DK_OFF"))"
 }
 
-# the default tools tree of the build: the three build directories hold one (equal mkosi.tools.manifest); one tar of
-# it, made as root (owners, modes, xattrs, ACLs), for the bundle
-TOOLS_DIRS="images/debian/foilbird-initrd images/debian/recovery profiles/k8s-worker"
+# the default tools tree of the build: the four build directories hold one (equal mkosi.tools.manifest; systemd-stub
+# builds the boot package); one tar of it, made as root (owners, modes, xattrs, ACLs), for the bundle
+TOOLS_DIRS="images/debian/systemd-stub images/debian/foilbird-initrd images/debian/recovery profiles/k8s-worker"
+STUB_IN=images/debian/systemd-stub/in   # the staged Debian source of the boot package (tools/stub-source.py, ignored by git)
 tools_archive() {
   local d m m0=
   for d in $TOOLS_DIRS; do
@@ -97,7 +110,7 @@ tools_restore() {
     sudo install -m 0644 -o root -g root "$B/tools/mkosi.tools.manifest" "$top/$d/mkosi.tools.manifest"
     [ "$(sha256sum < "$top/$d/mkosi.tools.manifest" | cut -c1-64)" = "$want" ] || fail build "$d: mkosi.tools.manifest is not the bundle's"
   done
-  say "tools tree restored from the bundle into $TOOLS_DIRS (mkosi.tools.manifest $want, all three equal)"
+  say "tools tree restored from the bundle into $TOOLS_DIRS (mkosi.tools.manifest $want, all equal)"
 }
 # a hang is a FAIL, not a silent step timeout: 15 min for one apt chain (a few seconds on the stand)
 aptv() { $OFFLINE_TOOLS timeout -k 10 900 python3 "$top/ci/bundle-apt-verify.py" --bundle "$1" --tree "${2:-$top}" -- sqv; }
@@ -108,6 +121,7 @@ do_bundle() {
   [ -s "$T/dist/SHA256SUMS" ] || fail bundle "no online agent dist ($T/dist/SHA256SUMS)"
   sha256sum < "$T/dist/SHA256SUMS" | cut -c1-64 > "$T/agent-dist-online.sha256"
   cp "$T/out/build-manifest.txt" "$T/manifest-online.txt" || fail bundle "no online manifest ($T/out/build-manifest.txt)"
+  cp "$T/out/pe-signing-gate.txt" "$T/pe-signing-gate-online.txt" || fail bundle "no online PE signing gate ($T/out/pe-signing-gate.txt)"
   dfp "after the online build"
   tools_offline
   if [ -x "$top/agent/tools/offline-inputs.sh" ]; then
@@ -131,7 +145,7 @@ do_bundle() {
   echo stray > "$T/pkgcache/stray-outside-the-list"
   sudo test -d "$T/pkgcache/cache/apt/archives/partial" && say "probe list-partial: apt's partial/ is there ($(sudo stat -c '%U %a' "$T/pkgcache/cache/apt/archives/partial"))"
   "$top/ci/bundle.sh" make "$B" --tree "$top" --cache "$T/apt-cache" --pkgcache "$T/pkgcache" --mkosi "$T/mkosi" \
-    --tools-archive "$T/tools.tar" --tools-manifest "$T/tools.manifest" "${ag[@]}" | tee -a "$SUM"
+    --tools-archive "$T/tools.tar" --tools-manifest "$T/tools.manifest" --stub-source "$top/$STUB_IN" "${ag[@]}" | tee -a "$SUM"
   [ "${PIPESTATUS[0]}" = 0 ] || fail bundle "bundle.sh make (probe list-partial: refused with partial/ there)"
   say "probe list-partial: bundle made with partial/ in the package cache"
   [ ! -e "$B/pkgcache/stray-outside-the-list" ] && ! grep -q 'stray-outside-the-list' "$B/MANIFEST.sha256" || fail bundle "probe list-stray: a file outside the list is in the bundle"
@@ -141,6 +155,10 @@ do_bundle() {
   echo "$FPR" > "$T/bkey.fpr"
   say "bundle signed with an ephemeral TEST key of the role, $FPR (a mechanism check only: in a closed network the holder signs, outside the build)"
   NL_BUNDLE_FPR=$FPR NL_BUNDLE_KEYRING=$T/bkeyring.gpg "$top/ci/bundle.sh" verify "$B" --tree "$top" | tee -a "$SUM"
+  # the local repository's pin (point 5 of bundle-apt-verify.py) on generated lists first: pass, extra .deb, changed .deb,
+  # foreign sha256 in its Packages, an InRelease of the job's own, no Size, another Filename
+  rc=0; python3 -I "$top/ci/bundle-apt-verify.py" --selftest > "$T/aptv-selftest.txt" 2>&1 || rc=$?; tee -a "$SUM" < "$T/aptv-selftest.txt"
+  [ "$rc" = 0 ] && grep -qx 'result=PASS' "$T/aptv-selftest.txt" || fail bundle "bundle-apt-verify.py --selftest rc=$rc: $(tail -n 1 "$T/aptv-selftest.txt")"
   aptv "$B" > "$T/aptv.txt" 2>&1 || rc=$?; tee -a "$SUM" < "$T/aptv.txt"
   [ "$rc" = 0 ] || fail bundle "the apt chain of the bundle (bundle-apt-verify.py rc=$rc; 124 = timeout)"
   # regression probe: the bare name "sqv" is resolved to an absolute path, not to the PATH wrapper (offline-try-3 hang)
@@ -219,10 +237,11 @@ do_probes() {
   # cache, everything else right (no root entry, no mkosi, no "== build-all:" step line). Positive control on an intact
   # copy with the same inputs: --check-inputs passes every input check and the bundle verify and stops before the first
   # step (a full call would build); so the refusal comes from the bundle, not from another input
-  ba() { # ba <bundle> [--check-inputs]: build-all.sh offline from <bundle>, the inputs of the offline build
+  ba() { # ba <bundle> [--check-inputs]: build-all.sh offline from <bundle>, the inputs of the offline build (a fresh history)
+    relhist "$(mktemp -u "$T/sbh-probe.XXXXXX")"
     env NL_OFFLINE=1 NL_BUNDLE="$1" NL_PKGCACHE="$1/pkgcache" "${base[@]}" TOOLS_EXEC="$OFFLINE_TOOLS" \
       SOURCE_DATE_EPOCH="$(git -C "$top" log -1 --format=%ct)" "$top/images/debian/tools/build-all.sh" \
-      --profile "$top/profiles/k8s-worker" --variant "$V" --version 1 --epoch 1 --min-version 1 \
+      --profile "$top/profiles/k8s-worker" --variant "$V" "${REL[@]}" "${HIST[@]}" \
       --keys "$KEYS" --agent-dist "$T/dist" --cache "$1/apt-cache" --output-dir "$P/out" "${@:2}" 2>&1
   }
   n=$((n + 1)); fresh; mkdir -p "$P/out"
@@ -277,9 +296,11 @@ do_clean() {
   # what the online build left in the tree as another user (TOOLS_EXEC = root in the tools container: apt-pin.py and
   # fetch-upstream.py prepare; sudo mkosi: outputs, mount points of BuildSources), named before it goes
   say "not $u's in the tree before the clean: $(sudo find "$top" -xdev -path "$top/.git" -prune -o ! -user "$u" -print | wc -l)"
-  for d in "$top"/images/debian/foilbird-initrd "$top"/images/debian/recovery "$top"/images/debian/mkosi "$top"/profiles/*; do
+  for d in "$top"/images/debian/systemd-stub "$top"/images/debian/foilbird-initrd "$top"/images/debian/recovery "$top"/images/debian/mkosi "$top"/profiles/*; do
     sudo rm -rf --one-file-system "$d/mkosi.tools" "$d/mkosi.cache" "$d/mkosi.output" "$d/mkosi.tools.manifest"
   done
+  # the online Debian source of the boot package: offline only the bundle's (do_build stages it)
+  sudo rm -rf --one-file-system "${top:?}/$STUB_IN"
   sudo rm -rf --one-file-system "$T/tools.tar" "$T/tools.manifest"   # the online tools tree: offline only the bundle's
   # the online set of the agent's build tools, exactly its directory (build-release.sh names it; the base stays): the
   # offline build installs the bundle's into the same path, never uses the online one
@@ -289,11 +310,12 @@ do_clean() {
   sudo rm -rf --one-file-system "$T/mkosi" "$T/apt-cache" "$T/pkgcache" "$T/out" "$T/dist" "$T/agent-inputs" "$T/agent-home" "$HOME/.cargo" "$HOME/.rustup" "$top/agent/target" "$ts_root"
   # removed by root, the user that wrote them (the tools container, mkosi): apt-pin.py prepare's out-dir, fetch-upstream.py's
   # out, the images of the online build under out/ (out/.keep is in git), the empty BuildSources mount points mkosi made
-  # in images/debian/mkosi, the bytecode of the tree's tools written by python3 as root
+  # in images/debian/mkosi, the bytecode of the tree's tools written by python3 as root; out/.keep and the search path
+  # out/sbsign of the boot package build (images/debian/systemd-stub/out/sbsign/.keep, in git) stay
   sudo rm -rf --one-file-system "$top/images/debian/mkosi/aptpin" "$top/images/debian/mkosi/nvsrc" \
     "$top/images/debian/mkosi/pinned.conf" "$top/images/debian/mkosi/apt-pin-inputs.json" "$top"/profiles/*/upstream
-  for d in "$top"/images/debian/foilbird-initrd/out "$top"/images/debian/recovery/out "$top"/images/debian/mkosi/out "$top"/profiles/*/out; do
-    if [ -d "$d" ]; then sudo find "$d" -mindepth 1 -maxdepth 1 ! -name .keep -exec rm -rf --one-file-system {} +; fi
+  for d in "$top"/images/debian/systemd-stub/out "$top"/images/debian/foilbird-initrd/out "$top"/images/debian/recovery/out "$top"/images/debian/mkosi/out "$top"/profiles/*/out; do
+    if [ -d "$d" ]; then sudo find "$d" -xdev -depth -mindepth 1 ! -path "$d/.keep" ! -path "$d/sbsign" ! -path "$d/sbsign/.keep" -delete; fi
   done
   for d in "$top"/images/debian/mkosi/image-tools "$top"/images/debian/mkosi/k8s-worker; do
     [ ! -e "$d" ] || sudo rmdir "$d" || fail clean "$d: not an empty mount point"
@@ -435,15 +457,23 @@ do_build() {
     say "agent dist: interim (online carried), not compared"
   fi
   # probe: after the clean there is no tools tree; an offline build without the bundle's is refused, never rebuilt
+  relhist "$(mktemp -u "$T/sbh-probe.XXXXXX")"
   if out=$(env NL_OFFLINE=1 NL_BUNDLE="$B" NL_PKGCACHE="$B/pkgcache" NL_BUNDLE_FPR="$(cat "$T/bkey.fpr")" NL_BUNDLE_KEYRING="$T/bkeyring.gpg" \
       TOOLS_EXEC="$OFFLINE_TOOLS" SOURCE_DATE_EPOCH="$(git -C "$top" log -1 --format=%ct)" "$top/images/debian/tools/build-all.sh" \
-      --profile "$top/profiles/k8s-worker" --variant "$V" --version 1 --epoch 1 --min-version 1 --keys "$KEYS" \
+      --profile "$top/profiles/k8s-worker" --variant "$V" "${REL[@]}" "${HIST[@]}" --keys "$KEYS" \
       --agent-dist "$dist" --cache "$B/apt-cache" --output-dir "$T/out-offline" --check-inputs 2>&1); then
     fail build "probe t-no-tools-tree: an offline build without a restored tools tree was not refused"
   fi
   grep -q 'no restored tools tree' <<< "$out" || fail build "probe t-no-tools-tree: refused for another reason: $(echo "$out" | tail -n 1)"
   say "probe t-no-tools-tree: refused before any step ($(echo "$out" | tail -n 1))"
   tools_restore
+  # the Debian source of the boot package from the bundle (the clean removed the online one): the offline build makes
+  # the package from it; build-all.sh and systemd-stub/build.sh verify it against BASE again
+  [ ! -e "$top/$STUB_IN" ] || fail build "$STUB_IN is there before the staging (the clean leaves none)"
+  mkdir -p "$top/$STUB_IN" && cp -a "$B/stub-source/systemd-source" "$top/$STUB_IN/" || fail build "staging of the boot package source from the bundle"
+  python3 -I "$top/images/debian/tools/stub-source.py" verify --cache "$top/$STUB_IN" > "$T/stubsrc-offline.txt" 2>&1 ||
+    failtail "$T/stubsrc-offline.txt" build "the bundle's boot package source does not verify against BASE"
+  say "boot package source staged from the bundle: $(tail -n 1 "$T/stubsrc-offline.txt")"
   # regression probe a-host-sqv: the apt chain on the runner host itself, sqv of the restored tools tree through its own
   # loader (the path of a build host without TOOLS_EXEC, build-all.sh's; its "--library-path ..." once read as options
   # of the verify): the intact bundle passes with that sqv, a changed .deb on a hard-link copy is refused
@@ -461,14 +491,22 @@ do_build() {
   mkdir -p "$T/offline-mkosi" && tar -xf "$B/mkosi.tar" -C "$T/offline-mkosi"
   say "apt metadata in the package cache: $(find "$B/pkgcache" -name '*InRelease*' | wc -l) InRelease, $(find "$B/pkgcache" -name '*.deb' | wc -l) .deb"
   mkdir -p "$T/out-offline"
+  # the release's dbx history: a new empty first one, as A's (ci/run-stage.sh): byte-equal history inputs A <-> B
+  mkdir -p "$T/sbh"; relhist "$T/sbh/5-offline"; say "$RH"
+  rc=0
   # NL_BUILD (a build host's root wrapper, its quota and thermal guard) reaches the build in the namespace as it reaches
   # the online one; empty (GitHub Actions): mkosi through sudo env, as before
   ns_run "$NS/count-build" PATH="$T/offline-mkosi/mkosi/bin:$PATH" HOME="$HOME" NL_BUILD="${NL_BUILD:-}" NL_OFFLINE=1 NL_PKGCACHE="$B/pkgcache" TOOLS_EXEC="$OFFLINE_TOOLS" \
     NL_BUNDLE="$B" NL_BUNDLE_FPR="$(cat "$T/bkey.fpr")" NL_BUNDLE_KEYRING="$T/bkeyring.gpg" \
     SOURCE_DATE_EPOCH="$(git -C "$top" log -1 --format=%ct)" "$top/images/debian/tools/build-all.sh" \
-    --profile "$top/profiles/k8s-worker" --variant "$V" --version 1 --epoch 1 --min-version 1 \
-    --keys "$KEYS" --agent-dist "$dist" --cache "$B/apt-cache" --output-dir "$T/out-offline" > "$T/build-offline.log" 2>&1 \
-    || { tail -n 40 "$T/build-offline.log"; fail build "build-all.sh offline"; }
+    --profile "$top/profiles/k8s-worker" --variant "$V" "${REL[@]}" "${HIST[@]}" \
+    --keys "$KEYS" --agent-dist "$dist" --cache "$B/apt-cache" --output-dir "$T/out-offline" > "$T/build-offline.log" 2>&1 || rc=$?
+  # B's build log whole in the job log, as A's (ci/run-stage.sh "build log (whole)"): its gate lines are read there
+  group_start "offline build log (whole)"; cat "$T/build-offline.log"; group_end
+  [ "$rc" = 0 ] || fail build "build-all.sh offline (rc $rc; the whole log above)"
+  # the release lines of B's build-params.txt, the rule of the harness channel (tests/ci/release-channel.sh params)
+  pr=0; bash "$top/tests/ci/release-channel.sh" params "$T/out-offline/build-params.txt" > "$T/release-params-B.txt" 2>&1 || pr=$?
+  say "$(tail -n 1 "$T/release-params-B.txt")"; [ "$pr" = 0 ] || fail build "release params of B: $(tail -n 1 "$T/release-params-B.txt")"
   say "offline apt: Get/Hit lines from the network $(grep -c -E '^(Get|Hit):[0-9]+ (https?|ftp)://' "$T/build-offline.log" || true), signature checks $(grep -c -i -E 'signature|InRelease' "$T/build-offline.log" || true)"
   say "network counter during the offline build: $(tr '\n' ' ' < "$NS/count-build" 2>/dev/null || echo 'MISSING')"
   dfp "after the offline build"
@@ -487,6 +525,41 @@ do_compare() {
   say "compare online <-> offline: $(tail -n 1 "$T/compare.txt") (rc $rc); network packets during the offline build: $p"
   [ "$rc" = 0 ] || fail compare "the offline image differs from the online one"
   [ "$p" = 0 ] || fail compare "the offline build sent $p packets"
+  # the release gate of the early /var key enrollment on the offline build (images/debian/tools/selfenroll-gate.py)
+  rc=0; python3 -I "$top/images/debian/tools/selfenroll-gate.py" --out-dir "$T/out-offline" > "$T/selfenroll-gate.txt" 2>&1 || rc=$?
+  say "selfenroll gate (offline build): $(tail -n 1 "$T/selfenroll-gate.txt") (rc $rc)"
+  [ "$rc" = 0 ] || { cat "$T/selfenroll-gate.txt"; fail selfenroll "the offline build is not a release of the early enrollment"; }
+  # the release summary of the offline build (ci/release-summary.py; stdout only, as the online build's written by
+  # ci/run-stage.sh step_image into $T/release-summary-A.txt), then both compared: the same release, the same lines
+  rc=0; python3 -I "$top/ci/release-summary.py" --out-dir "$T/out-offline" --cargo-toml "$top/agent/Cargo.toml" \
+    > "$T/release-summary-B.txt" 2> "$T/release-summary-B.err" || rc=$?
+  tee -a "$SUM" < "$T/release-summary-B.txt"; cat "$T/release-summary-B.err"
+  [ "$rc" = 0 ] || fail summary "release summary of the offline build rc=$rc: $(tail -n 1 "$T/release-summary-B.txt")"
+  rc=0; f=$(python3 -I "$top/ci/release-summary.py" --compare "$T/release-summary-A.txt" "$T/release-summary-B.txt" 2>&1) || rc=$?
+  say "$f"
+  [ "$rc" = 0 ] || fail summary "online != offline release summary: $f"
+  # the PE signatures (images/debian/tools/pe-signing-gate.py, docs/reproducible-build.md): (1) the gate outputs of both
+  # builds (build-image.sh, every build) name the same signed PEs with the same bytes; (2) the signing tool itself: our
+  # systemd-sbsign (SBSIGN_SHA256) signs systemd-boot of the package byte-equal twice with one SOURCE_DATE_EPOCH, with
+  # another only signingTime and the signature change, and Debian's tool of the tools tree does not write that time;
+  # (3) ukify ran the bare systemd-sbsign (found through ExtraSearchPaths) twice per signing section of both logs
+  local pg=$top/images/debian/tools/pe-signing-gate.py tt=$top/profiles/k8s-worker/mkosi.tools sx debs
+  rc=0; python3 -I "$pg" compare "$T/pe-signing-gate-online.txt" "$T/out-offline/pe-signing-gate.txt" > "$T/signed-pe.txt" 2>&1 || rc=$?
+  tee -a "$SUM" < "$T/signed-pe.txt"
+  [ "$rc" = 0 ] || fail sign "signed PEs online != offline: $(tail -n 1 "$T/signed-pe.txt")"
+  sx=$(git -C "$top" log -1 --format=%ct)
+  debs=("$top"/images/debian/systemd-stub/out/foilbird-boot-efi_*_amd64.deb)
+  [ "${#debs[@]}" = 1 ] && [ -f "${debs[0]}" ] || fail sign "want one foilbird-boot-efi .deb for the signing control, found: ${debs[*]}"
+  rc=0; python3 -I "$pg" control --deb "${debs[0]}" --key "$KEYS/sb/db.key" --cert "$KEYS/sb/db.crt" \
+    --patched "$top/images/debian/systemd-stub/out/sbsign/systemd-sbsign" --pin-file "$top/images/debian/patches/systemd/SBSIGN_SHA256" \
+    --unpatched "$tt/usr/lib/systemd/systemd-sbsign" --tools-tree "$tt" --sde-x "$sx" --sde-y "$((sx + 86400))" > "$T/signing-control.txt" 2>&1 || rc=$?
+  cat "$T/signing-control.txt"; say "$(tail -n 1 "$T/signing-control.txt")"
+  [ "$rc" = 0 ] || fail sign "signing control: $(tail -n 1 "$T/signing-control.txt")"
+  for f in "$T/build.log" "$T/build-offline.log"; do
+    rc=0; python3 -I "$pg" ukify-log "$f" > "$T/ukify-log-${f##*/}.txt" 2>&1 || rc=$?
+    cat "$T/ukify-log-${f##*/}.txt"; say "ukify ${f##*/}: $(tail -n 1 "$T/ukify-log-${f##*/}.txt")"
+    [ "$rc" = 0 ] || fail sign "ukify-log ${f##*/}: $(tail -n 1 "$T/ukify-log-${f##*/}.txt")"
+  done
   echo "=== BEGIN build-manifest.txt"; cat "$T/out-offline/build-manifest.txt"; echo "=== END build-manifest.txt"
   f=$top/images/debian/mkosi/apt-pin-inputs.json; [ ! -f "$f" ] || { echo "=== BEGIN apt-pin-inputs.json"; sed '$a\' "$f"; echo "=== END apt-pin-inputs.json"; }
   dfp "end of the stage"

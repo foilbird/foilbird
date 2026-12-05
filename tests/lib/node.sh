@@ -68,7 +68,7 @@ node_reboot() {
   if ! vm_wait_new_boot "$NODE" "$b0" "${API_TIMEOUT:-600}"; then
     res "$NODE" "shutdown:$lb" FAIL "no new boot in ${API_TIMEOUT:-600}s ($(cat "$LOGS/${lb}.rpc.txt"))"; return 1
   fi
-  tail -n +"$((l0 + 1))" "$ser" > "$LOGS/${lb}.serial.log"
+  ser_from "$ser" "$l0" > "$LOGS/${lb}.serial.log"
   local tr d w
   tr=$(grep -a -m1 -E 'reboot: Restarting system' "$LOGS/${lb}.serial.log" | cut -c1-12)
   d=$(python3 -I -c 'import sys, datetime as d

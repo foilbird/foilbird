@@ -1,0 +1,24 @@
+# /var was not opened: mask logind for this boot only (/run), so that a D-Bus activation of org.freedesktop.login1
+# fails at once. systemd-logind has StateDirectory= (an implicit RequiresMountsFor= on /var): its activation job fails
+# with result 'dependency', which PID1 does not report to dbus-daemon, and every caller waits the bus's
+# service_start_timeout (25 s; root's `systemctl reboot` asks logind twice before it falls back to PID1). A masked unit
+# gets no job, and PID1 reports the activation failure at once. The node's agent does not use logind without /var
+# (foil-agent-novar.service reboots through PID1). A boot with /var skips this unit (its condition); the mask is gone
+# at the next boot. The daemon-reload must keep foil-var-unlock.service failed with its start limit hit
+# (a reload that reset it would let var.mount try the TPM again). No shell.
+# docs/disk-encryption.md, "When no token opens /var".
+[Unit]
+Description=Mask logind without /var for this boot (foilbird)
+DefaultDependencies=no
+After=foil-var-report.service var.mount foil-var-unlock.service
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+ConditionPathIsMountPoint=!/var
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/systemctl --runtime --no-reload mask systemd-logind.service dbus-org.freedesktop.login1.service
+ExecStart=/usr/bin/systemctl daemon-reload
+StandardOutput=journal
+StandardError=journal

@@ -6,7 +6,7 @@
 #   IMAGE=... FOILCTL=... tests/container.sh [scenario...]
 #   tests/container.sh --selfcheck       the harness's own tools inside the container (no image)
 # The repository is mounted read-only at /src; the image, foilctl and, when set, KEYS, CHANNEL and AGENT_SUMS read-only
-# under /in; the work directory at /work (WORK on the host, default a new directory under ${TMPDIR:-/var/tmp}).
+# under /in (DBX_PAYLOADS, a directory, at /in/dbx); the work directory at /work (WORK on the host, default a new directory under ${TMPDIR:-/var/tmp}).
 # /dev/kvm is passed when it exists; the container needs no privileges for QEMU. Without KEYS the keys are generated
 # inside the container on its tmpfs (/dev/shm); a run with CHANNEL needs the KEYS the releases were built with.
 set -euo pipefail
@@ -21,6 +21,8 @@ if [ "${1:-}" != --selfcheck ]; then
   [ -z "${KEYS:-}" ] || inputs+=(-v "$(readlink -f "$KEYS"):/in/keys:ro" -e KEYS=/in/keys)
   [ -z "${CHANNEL:-}" ] || inputs+=(-v "$(readlink -f "$CHANNEL"):/in/channel:ro" -e CHANNEL=/in/channel)
   [ -z "${AGENT_SUMS:-}" ] || inputs+=(-v "$(readlink -f "$AGENT_SUMS"):/in/agent.sums:ro" -e AGENT_SUMS=/in/agent.sums)
+  # the dbx payloads of the CI history (scenarios/90-dbx.sh): a directory, read-only
+  [ -z "${DBX_PAYLOADS:-}" ] || inputs+=(-v "$(readlink -f "$DBX_PAYLOADS"):/in/dbx:ro" -e DBX_PAYLOADS=/in/dbx)
 fi
 work=${WORK:-$(mktemp -d "${TMPDIR:-/var/tmp}/harness.XXXXXX")}; mkdir -p "$work"; work=$(readlink -f "$work")
 dev=(); [ -e /dev/kvm ] && dev=(--device /dev/kvm)

@@ -56,8 +56,10 @@ The access levels, the role table and the rules for new fields are in `api/READM
    failed or hung boot spends a try, and after the last one systemd-boot boots the previous release
    ([boot-assessment.md](boot-assessment.md), [decision 0003](decisions/0003-boot-loop-recovery.md)). There is no RPC to
    confirm a boot from outside.
-4. `Rollback` boots the previous release on the operator's request; `RaiseMinVersion` raises the floor and wipes the
-   key slots of older epochs, so an older release can no longer open `/var`.
+4. `Rollback` boots the previous release on the operator's request, from a committed release only (before the commit the
+   counter of step 3 rolls back, [boot-assessment.md](boot-assessment.md)); `RaiseMinVersion` raises the floor and wipes
+   the key slots of older epochs, so an older release can no longer open `/var`; a release of PCR key epoch 2 or later
+   raises the floor itself after its commit.
 
 ## Profiles
 

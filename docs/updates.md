@@ -34,7 +34,7 @@ What the state partition is for, and its size:
 |---|---|---|
 | node configuration `config.pb` + `generation`, a second copy per schema/release (ADR 0005) | `/var/lib/foil-agent` | a `NodeConfig` arrives in one gRPC message (4 MiB limit): ≤ 8 MiB for two copies; real configs, with an inline cluster CA, are tens of KiB |
 | anti-rollback floor, committed releases, `/var` epochs and epoch keys | `/var/lib/foilbird` | < 1 MiB |
-| node identity: agent TLS key, certificate and CA chain; later registration credentials (TPM AK/EK certificates) | ESP bridge / credentials | < 1 MiB |
+| node identity: agent TLS key, certificate and CA chain; later registration credentials (TPM AK/EK certificates) | `/var/lib/foilbird/tls` (from the first-boot bridge on the ESP) | < 1 MiB |
 | control plane PKI and kubeconfigs (`/etc/kubernetes/pki`, `*.conf`) | `/var` | kubeadm writes about 30 files, < 1 MiB |
 | **not** in it: update downloads (`/var/lib/foil-agent/staging`, a release is ≈ 2.7 GiB), etcd data (stays on `/var` in v1-alpha), logs, container images | `/var` | — |
 

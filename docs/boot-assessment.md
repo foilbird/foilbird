@@ -30,6 +30,9 @@ UKI names in steady state: `+3-0` = installed, never booted; `+N-M` = being asse
 `+0` / `+0-N` = abandoned (operator Rollback / tries exhausted). `+3` (no done count) appears only on entries re-armed by
 an older image. The agent reads these names, it never renames them.
 
+`Rollback` works on a committed release only: before the commit it is refused (`FAILED_PRECONDITION`, "<version> is not
+committed; before the commit the boot counter rolls back"), and the try counter above is the only way back.
+
 ## Recovery entry (decision 0003)
 
 `images/debian/recovery` builds `foilbird-recovery.efi`, a UKI with the whole system in its initrd, signed with the same
@@ -56,8 +59,14 @@ The agent's `foil-boot-check.service` (`agent/systemd/`) decides "healthy":
 - Exit 0: all mandatory checks of the profile passed; `boot-complete.target` is reached and the entry is committed.
   After the last failed try the previous release boots.
 - `WantedBy=multi-user.target` as well, so the check also runs on a committed entry (no counter, no
-  `boot-complete.target`); there a failed check still reboots the node, so a mandatory check that cannot pass, such
-  as `var-mounted`, reboots it repeatedly (a known limitation, a fix is planned).
+  `boot-complete.target`); there a failed check still reboots the node, except `var-mounted` when `/var` was not
+  opened or was refused: rebooting would not open it, so the check exits with status 3 (`SuccessExitStatus=3`, result
+  `FAIL`) and the node stays up for diagnostics (`docs/disk-encryption.md`, "When no token opens /var"), and except
+  `var-selfenroll` (the early boot phase left no token of the booted PCR epoch opening `/var`): on a counted entry it
+  fails the boot like any check, so the tries roll back to the previous release, whose token was not wiped; on a
+  committed entry there is nothing to roll back to, so it exits with status 3 as well (an incident, the class in
+  GetHealth and in the journal line `boot-check FAIL var-selfenroll: <class>: ...`), unless another hard check
+  (`usr-verity`, `kubelet-crashloop`, `gpu`) fails in the same boot: then it fails and reboots as before.
 - Result for the API: `/run/foilbird/boot-check.result` (`PASS`/`FAIL`).
 - Not covered by the check: a boot that never reaches it. Found on Debian 13: a slot that fails in the initrd (for
   example verity setup) stops in emergency mode and never reboots, so no try is spent. This needs reboot-on-failure in

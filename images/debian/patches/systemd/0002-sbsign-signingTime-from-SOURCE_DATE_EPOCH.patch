@@ -1,0 +1,77 @@
+Description: sbsign: signingTime from SOURCE_DATE_EPOCH (seconds)
+ systemd-sbsign of 257 adds no signingTime attribute, so OpenSSL adds the current time when the signature
+ is finalised and two signings of the same input differ. Add the attribute from $SOURCE_DATE_EPOCH, read as
+ seconds; unset, unparsable or out of range means the current time, as upstream does.
+Origin: backport, https://github.com/systemd/systemd/commit/6f3ef02067a0bd7ccaafc7d87e07e3836ae1a2c9
+ (sbsign: signing time from $SOURCE_DATE_EPOCH, v258) with the fix of
+ https://github.com/systemd/systemd/commit/f6edc812305f2cac26534c0aa29d1d1329fd0029 (the value is in seconds, v260)
+Author: The Foilbird Authors <noreply@foilbird.invalid>
+Forwarded: not-needed
+---
+--- a/src/sbsign/sbsign.c
++++ b/src/sbsign/sbsign.c
+@@ -7,6 +7,7 @@
+ #include "build.h"
+ #include "copy.h"
+ #include "efi-fundamental.h"
++#include "env-util.h"
+ #include "fd-util.h"
+ #include "log.h"
+ #include "main-func.h"
+@@ -15,6 +16,7 @@
+ #include "pe-binary.h"
+ #include "pretty-print.h"
+ #include "stat-util.h"
++#include "time-util.h"
+ #include "tmpfile-util.h"
+ #include "verbs.h"
+ 
+@@ -158,6 +160,30 @@
+         return 1;
+ }
+ 
++/* Signing time from SOURCE_DATE_EPOCH: the value is in seconds; unset or unparsable means now, as upstream. */
++static int asn1_timestamp(ASN1_TIME **ret) {
++        ASN1_TIME *t;
++        uint64_t epoch = UINT64_MAX;
++        int r;
++
++        assert(ret);
++
++        r = secure_getenv_uint64("SOURCE_DATE_EPOCH", &epoch);
++        if (r < 0 && r != -ENXIO)
++                log_debug_errno(r, "Failed to parse $SOURCE_DATE_EPOCH, ignoring: %m");
++        if (r >= 0 && epoch > (uint64_t) TIME_T_MAX) {
++                log_debug("$SOURCE_DATE_EPOCH %" PRIu64 " is out of range, ignoring.", epoch);
++                r = -ERANGE;
++        }
++
++        t = ASN1_TIME_set(NULL, r < 0 ? time(NULL) : (time_t) epoch);
++        if (!t)
++                return log_oom();
++
++        *ret = t;
++        return 0;
++}
++
+ static int verb_sign(int argc, char *argv[], void *userdata) {
+         _cleanup_(openssl_ask_password_ui_freep) OpenSSLAskPasswordUI *ui = NULL;
+         _cleanup_(EVP_PKEY_freep) EVP_PKEY *private_key = NULL;
+@@ -234,6 +260,17 @@
+                 return log_error_errno(SYNTHETIC_ERRNO(EIO), "Failed to add signed attribute to pkcs7 signer info: %s",
+                                        ERR_error_string(ERR_get_error(), NULL));
+ 
++        ASN1_TIME *signing_time = NULL;
++        r = asn1_timestamp(&signing_time);
++        if (r < 0)
++                return r;
++
++        if (PKCS7_add0_attrib_signing_time(si, signing_time) == 0) {
++                ASN1_TIME_free(signing_time);
++                return log_error_errno(SYNTHETIC_ERRNO(EIO), "Failed to add signing time to pkcs7 signer info: %s",
++                                       ERR_error_string(ERR_get_error(), NULL));
++        }
++
+         _cleanup_close_ int srcfd = open(argv[1], O_RDONLY|O_CLOEXEC);
+         if (srcfd < 0)
+                 return log_error_errno(errno, "Failed to open %s: %m", argv[1]);

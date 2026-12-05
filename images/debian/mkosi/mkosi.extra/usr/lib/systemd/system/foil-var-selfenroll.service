@@ -1,0 +1,30 @@
+# docs/disk-encryption.md: the key slot of the booted PCR epoch, kept in the early boot phase (foil-var-epoch early).
+# The booted UKI signs PCR 11 for the early boot phases only (--pcr-phases=early): once the sysinit phase is measured the
+# TPM no longer opens /var, so all that needs it runs here, between foil-var-unlock (which opened /var with a token of
+# the booted or the previous epoch) and the sysinit phase: the test of the tokens of the booted key, the self-enrollment
+# of one when none of our policy opens (the first boot of a release of a new epoch), and the record
+# /run/foilbird/var-epoch/early that raise of this boot reads instead of asking the TPM. Opens nothing itself: /var is
+# open and mounted before it starts.
+[Unit]
+Description=TPM /var key slot of the booted PCR epoch (early boot phase)
+DefaultDependencies=no
+After=foil-var-unlock.service var.mount tpm2.target
+Requires=var.mount
+# before the sysinit phase is measured, explicitly (as foil-var-unlock)
+Before=systemd-pcrphase-sysinit.service sysinit.target shutdown.target
+Conflicts=shutdown.target
+# only for an encrypted var partition (a plain one has no token), and only with /var mounted
+ConditionPathExists=/dev/disk/foilbird/var-luks
+ConditionPathIsMountPoint=/var
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# one operation at a time with foil-var-epoch@.service (same lock)
+ExecStart=/usr/bin/flock /run/foil-var-epoch.lock /usr/libexec/foil-var-epoch early
+TimeoutStartSec=5min
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=sysinit.target

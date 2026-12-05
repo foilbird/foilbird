@@ -102,34 +102,20 @@ async fn refuses_incomplete_tampered_unknown_and_uncommitted() {
     assert!(matches!(s.start("2").await, Err(Refusal::Policy(StageError::NotCommitted, _))));
 }
 
+/// StageUpdate enrolls no /var key slot (a release of a new epoch enrolls its own in its first boot's early phase):
+/// the enroll unit is never started, not even when it would fail.
 #[tokio::test]
-async fn enroll_runs_before_install() {
-    let root = tmp("stage-enroll");
+async fn stage_enrolls_nothing() {
+    let root = tmp("stage-noenroll");
     let mock = Arc::new(Mock::default());
+    *mock.key_fail.lock().unwrap() = Some(("enroll".into(), "refused: would fail".into()));
     let s = stager(fixtures().join("channel"), root.join("staging"), "0", mock.clone());
     s.start("2").await.ok().expect("accepted");
     let st = settle(&s).await;
     assert_eq!(st.phase, StagePhase::Staged as i32, "{st:?}");
-    assert_eq!(*mock.key_ops.lock().unwrap(), vec![("enroll".to_string(), "2".to_string())]);
+    assert!(mock.key_ops.lock().unwrap().is_empty(), "no var-epoch unit: {:?}", mock.key_ops.lock().unwrap());
     assert_eq!(mock.installs.lock().unwrap().len(), 1);
-    let e = s.state.lock().await.enroll.clone().unwrap();
-    assert_eq!(e.phase, foil_agent::pb::KeyOpPhase::Done as i32);
-}
-
-#[tokio::test]
-async fn failed_enroll_installs_nothing() {
-    let root = tmp("stage-enroll-fail");
-    let mock = Arc::new(Mock::default());
-    *mock.key_fail.lock().unwrap() = Some(("enroll".into(), "refused: foilbird-deb_2.efi does not match SHA256SUMS".into()));
-    let s = stager(fixtures().join("channel"), root.join("staging"), "0", mock.clone());
-    s.start("2").await.ok().expect("accepted");
-    let st = settle(&s).await;
-    assert_eq!(st.phase, StagePhase::Failed as i32);
-    assert_eq!(err(&st), StageError::Enroll, "{st:?}");
-    assert!(st.detail.contains("does not match"), "{st:?}");
-    assert!(mock.installs.lock().unwrap().is_empty(), "no slot without a key slot");
-    assert!(std::fs::symlink_metadata(root.join("staging/current")).is_err(), "current removed");
-    assert!(!root.join("staging/2").exists(), "staged copy removed");
+    assert!(s.state.lock().await.enroll.is_none());
 }
 
 #[tokio::test]
@@ -153,30 +139,68 @@ async fn raise_preconditions_and_floor() {
     assert!(matches!(s.start("2").await, Err(Refusal::Policy(StageError::BelowMinVersion, _))));
 }
 
-/// With var-epochs on the node the staged UKI's epoch must be
-/// enrolled or newer than the booted one; else refused before enroll and install.
-/// The fixture UKI is not a PE image: its epoch is unknown.
+/// On a LUKS2 /var the staged UKI is checked against the image's header report of this boot before anything is
+/// installed: no report (or one of another boot) -> HEADER_REPORT; a report whose tokens' keys do not sign the release
+/// (the fixture UKI is not a PE image: no .pcrsig) -> EPOCH_NOT_ENROLLED. Neither starts a unit or installs.
 #[tokio::test]
-async fn epoch_guard_refuses_before_enroll() {
-    let root = tmp("stage-epoch");
-    let foilbird = root.join("foilbird");
-    std::fs::create_dir_all(&foilbird).unwrap();
-    std::fs::write(foilbird.join("var-epochs"), "1\n").unwrap();
+async fn header_guard_refuses_before_install() {
+    let root = tmp("stage-header");
+    let report = root.join("slots");
     let mock = Arc::new(Mock::default());
-    let s = stager_with(fixtures().join("channel"), root.join("staging"), "0", mock.clone(), Some(foilbird.clone()));
+    let s = stager_var(fixtures().join("channel"), root.join("staging"), "0", mock.clone(), None, true, Some(report.clone()));
+    let refused = |st: &foil_agent::pb::StageStatus, want: StageError, pre: &str| {
+        assert_eq!(st.phase, StagePhase::Failed as i32, "{st:?}");
+        assert_eq!(err(st), want, "{st:?}");
+        assert!(st.detail.starts_with(pre), "{st:?}");
+    };
     s.start("2").await.ok().expect("accepted");
-    let st = settle(&s).await;
-    assert_eq!(st.phase, StagePhase::Failed as i32, "{st:?}");
-    assert_eq!(err(&st), StageError::EpochNotEnrolled, "{st:?}");
-    assert!(st.detail.starts_with("EPOCH_NOT_ENROLLED"), "{st:?}");
-    assert!(mock.key_ops.lock().unwrap().is_empty(), "enroll not started");
+    refused(&settle(&s).await, StageError::HeaderReport, "HEADER_REPORT: missing");
+    std::fs::write(&report, "schema=1\nboot_id=b0\nour_token_keys=\n").unwrap();
+    s.start("2").await.ok().expect("accepted");
+    refused(&settle(&s).await, StageError::HeaderReport, "HEADER_REPORT: other-boot");
+    std::fs::write(&report, "schema=1\nboot_id=b1\nour_token_keys=\n").unwrap();
+    s.start("2").await.ok().expect("accepted");
+    refused(&settle(&s).await, StageError::EpochNotEnrolled, "EPOCH_NOT_ENROLLED");
+    assert!(mock.key_ops.lock().unwrap().is_empty(), "no unit started");
     assert!(mock.installs.lock().unwrap().is_empty(), "nothing installed");
     assert!(std::fs::symlink_metadata(root.join("staging/current")).is_err());
     assert!(!root.join("staging/2").exists() && !root.join("staging/2.partial").exists(), "staging cleaned");
-    // no var-epochs (node encrypted before var-epoch is told apart by var_protection; here not LUKS2): staged as before
-    std::fs::remove_file(foilbird.join("var-epochs")).unwrap();
-    s.start("2").await.ok().expect("accepted");
-    let st = settle(&s).await;
-    assert_eq!(st.phase, StagePhase::Staged as i32, "{st:?}");
-    assert!(st.detail.is_empty(), "{st:?}");
+}
+
+/// PostSecureBootUpdate in the stager: refused while a stage or a raise runs (FAILED_PRECONDITION, no unit); the pure
+/// parts: the request's shape and the mapping of the unit's answer.
+#[tokio::test]
+async fn post_secure_boot_busy_and_mapping() {
+    use foil_agent::pb::{KeyOpPhase, KeyOperation, SecureBootVariable, StageStatus};
+    use foil_agent::update::{post_args, post_outcome, KeyOutcome, PostRefusal};
+    let root = tmp("post-busy");
+    let foilbird = root.join("foilbird");
+    std::fs::create_dir_all(foilbird.join("committed")).unwrap();
+    std::fs::write(foilbird.join("committed/1"), "").unwrap();
+    let mock = Arc::new(Mock::default());
+    let s = stager_with(fixtures().join("channel"), root.join("staging"), "0", mock.clone(), Some(foilbird));
+    let sha = "ab".repeat(32);
+    let dbx = SecureBootVariable::Dbx as i32;
+    s.state.lock().await.raise = Some(KeyOperation { phase: KeyOpPhase::Running as i32, ..Default::default() });
+    assert!(matches!(s.post_secure_boot("1", dbx, &sha, "").await, Err(PostRefusal::Precondition(d)) if d.contains("a raise is running")));
+    s.state.lock().await.raise = None;
+    s.state.lock().await.stage = Some(StageStatus { phase: StagePhase::Downloading as i32, ..Default::default() });
+    assert!(matches!(s.post_secure_boot("1", dbx, &sha, "").await, Err(PostRefusal::Precondition(d)) if d.contains("being staged")));
+    assert!(mock.key_ops.lock().unwrap().is_empty(), "busy: no unit");
+    s.state.lock().await.stage = None;
+    assert!(s.post_secure_boot("1", dbx, &sha, "ok").await.is_ok());
+    assert_eq!(*mock.key_ops.lock().unwrap(), vec![("dbx".to_string(), sha.clone())]);
+    // shape
+    assert_eq!(post_args(dbx, &sha, &"é".repeat(128)), Ok("dbx"), "256 bytes of printable UTF-8");
+    assert!(post_args(dbx, &sha, &"é".repeat(129)).is_err(), "258 bytes");
+    assert!(post_args(SecureBootVariable::Unspecified as i32, &sha, "").is_err());
+    assert!(post_args(99, &sha, "").is_err(), "an unknown variable value");
+    assert_eq!(post_args(SecureBootVariable::Db as i32, &sha, ""), Ok("db"));
+    // the unit's answer
+    let o = |phase: KeyOpPhase, d: &str| KeyOutcome { phase, detail: d.into() };
+    assert_eq!(post_outcome(&o(KeyOpPhase::Done, "posted")), Ok(()));
+    assert_eq!(post_outcome(&o(KeyOpPhase::Failed, "refused: stray-keyslot 4")), Err(PostRefusal::Precondition("stray-keyslot 4".into())));
+    assert_eq!(post_outcome(&o(KeyOpPhase::Skipped, "/var not TPM-bound")), Err(PostRefusal::Precondition("noop: /var not TPM-bound".into())));
+    assert_eq!(post_outcome(&o(KeyOpPhase::Failed, "error: x")), Err(PostRefusal::Failed("error: x".into())));
+    assert_eq!(post_outcome(&o(KeyOpPhase::Failed, "job failed")), Err(PostRefusal::Failed("job failed".into())));
 }

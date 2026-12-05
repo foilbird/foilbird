@@ -295,6 +295,17 @@ impl Table for pb::RaiseMinVersionResponse {
     }
 }
 
+impl Table for pb::PostSecureBootUpdateResponse {
+    fn table(&self, node: &str) -> String {
+        let (version, phase, detail) = self
+            .post
+            .as_ref()
+            .map(|k| (ver(&k.version), en!(pb::KeyOpPhase, k.phase, "KEY_OP_PHASE_"), k.detail.clone()))
+            .unwrap_or_default();
+        render(Some(&["NODE", "BOOTED", "POST", "DETAIL"]), &[vec![node.to_string(), version, phase, detail]])
+    }
+}
+
 impl Table for pb::StageUpdateResponse {
     fn table(&self, node: &str) -> String {
         render(Some(&["NODE", "OPERATION-ID"]), &[vec![node.to_string(), self.operation_id.clone()]])
@@ -387,6 +398,7 @@ mod tests {
                 pb::HealthCheck { name: "x".into(), status: 99, detail: "unknown status".into() },
             ],
             boot: Some(pb::BootState { confirmation: pb::BootConfirmation::Confirmed as i32, entry: "foilbird_2.efi".into(), tries_left: -1, rollback: None }),
+            var_protection: None,
         };
         let want = [
             "NODE        NAME          STATUS   DETAIL",

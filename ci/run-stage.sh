@@ -14,12 +14,12 @@
 #   check      preflight tag oss errexit shsyntax selftest proto agent result  (branch ci/check-*, no tag: the gates,
 #              bash -n, the harness's offline check selftest, the static check of the .proto, the agent)
 #   lock       preflight tag oss keyfacts lock                      (fails on purpose: the locks are reviewed and committed)
-#   cp | gpu   preflight tag oss agent disk host snapshot keyfacts image  (image only after a passing agent step)
-#   harness    preflight tag oss agent disk host snapshot keyfacts image harness_rel harness_test  (the harness gate:
+#   cp | gpu   preflight tag oss agent disk host snapshot keyfacts stubsrc image  (image only after a passing agent step)
+#   harness    preflight shm tag oss agent disk host snapshot keyfacts stubsrc image harness_rel harness_test  (the harness gate:
 #              make test STRICT=1 against releases 1-4 built in the job; tag harness-try-*)
 #   offline    as cp or gpu (NL_OFFLINE_VARIANT, cp by default; NL_PKGCACHE: mkosi's package cache), then offline_bundle
 #              offline_probes offline_clean offline_net offline_build offline_compare (ci/offline.sh), all of that variant
-# Steps: preflight tag oss errexit shsyntax selftest proto agent disk host snapshot keyfacts initrd lock image harness_rel harness_test offline_* result
+# Steps: preflight shm tag oss errexit shsyntax selftest proto agent disk host snapshot keyfacts initrd lock stubsrc image harness_rel harness_test offline_* result
 # Every step runs in a process of its own (`bash ci/run-stage.sh __step <name>`, started by run_step): a step body called
 # from `"step_x" || rc=$?` (or under if/&&/!) runs with errexit ignored - its own `set -e` would do nothing (bash(1)) - so
 # a step never runs inside such a context; what a step decides on is still read explicitly (rc, PIPESTATUS, exit).
@@ -155,6 +155,20 @@ PY
   [ $r = 0 ] || { echo "PROVENANCE FAIL: rc=$r reading $1 $2" | tee -a "$SUM"; return 1; }
 }
 
+# release_summary <out dir> <file> <build rc>: the gate verdicts of the build read back from its output directory
+# (ci/release-summary.py: uki-epoch-gate, osrel, artifacts, cred-gate, the agent of the SBOM) into <file> (the helper's
+# stdout only: ci/offline.sh compares it with the offline build's) and the summary. Called whatever the build returned:
+# a failed build still shows what it left. Returns <build rc> when that is not 0 (never masked), else 1 when a line
+# fails (RELEASE SUMMARY FAIL), else 0
+release_summary() {
+  local r=0
+  pipe_rc "$2" python3 -I ci/release-summary.py --out-dir "$1" --cargo-toml agent/Cargo.toml || r=$?
+  cat "$2" >> "$SUM"
+  [ $r = 0 ] || echo "RELEASE SUMMARY FAIL: $1 rc=$r" | tee -a "$SUM"
+  [ "$3" = 0 ] || return "$3"
+  [ $r = 0 ] || return 1
+}
+
 # the build is "by tag": the commit must carry a CI_TAG_GLOB tag
 step_tag() (
 set -eo pipefail
@@ -217,6 +231,87 @@ cd "$TOP"
 r=0; pipe_rc "$T/selftest.txt" bash tests/lib/check_selftest.sh || r=$?
 { echo '```'; tail -n 1 "$T/selftest.txt"; echo '```'; } >> "$SUM"
 [ $r = 0 ] || { echo "SELFTEST FAIL: tests/lib/check_selftest.sh rc=$r" | tee -a "$SUM"; exit 1; }
+# the negative probe of the credential gate (tests/ci/cred-gate-selftest.sh: small trees, no image)
+r=0; pipe_rc "$T/cred-gate-selftest.txt" bash tests/ci/cred-gate-selftest.sh || r=$?
+{ echo '```'; tail -n 1 "$T/cred-gate-selftest.txt"; echo '```'; } >> "$SUM"
+[ $r = 0 ] || { echo "SELFTEST FAIL: tests/ci/cred-gate-selftest.sh rc=$r" | tee -a "$SUM"; exit 1; }
+# the negative probe of the lab-code gate (tests/ci/lab-gate-selftest.sh: a stand-in agent dist, no image): each lab-only
+# agent feature is found by each of its signs
+r=0; pipe_rc "$T/lab-gate-selftest.txt" bash tests/ci/lab-gate-selftest.sh || r=$?
+{ echo '```'; tail -n 1 "$T/lab-gate-selftest.txt"; echo '```'; } >> "$SUM"
+[ $r = 0 ] || { echo "SELFTEST FAIL: tests/ci/lab-gate-selftest.sh rc=$r" | tee -a "$SUM"; exit 1; }
+# the phase checks of the PCR epoch gate (tests/ci/uki-phase-gate-selftest.py: synthetic UKIs, no image)
+r=0; pipe_rc "$T/uki-phase-gate-selftest.txt" python3 -I tests/ci/uki-phase-gate-selftest.py || r=$?
+{ echo '```'; tail -n 1 "$T/uki-phase-gate-selftest.txt"; echo '```'; } >> "$SUM"
+[ $r = 0 ] || { echo "SELFTEST FAIL: tests/ci/uki-phase-gate-selftest.py rc=$r" | tee -a "$SUM"; exit 1; }
+# the epoch table is append-only (tests/ci/release-epochs-append-only.py): its own fixtures, then the anchor (the rows of
+# the last release tag, kept in the script) against the table of this tree. This tree is published as one commit, so the
+# history and the tag are compared on the lab clone only (--history); the anchor's sha256 goes to the summary
+r=0; pipe_rc "$T/release-epochs-selftest.txt" python3 -I tests/ci/release-epochs-append-only.py --selftest || r=$?
+{ echo '```'; tail -n 1 "$T/release-epochs-selftest.txt"; echo '```'; } >> "$SUM"
+[ $r = 0 ] || { echo "SELFTEST FAIL: tests/ci/release-epochs-append-only.py --selftest rc=$r" | tee -a "$SUM"; exit 1; }
+r=0; pipe_rc "$T/release-epochs.txt" python3 -I tests/ci/release-epochs-append-only.py || r=$?
+{ echo '```'; cat "$T/release-epochs.txt"; echo '```'; } >> "$SUM"
+[ $r = 0 ] || { echo "SELFTEST FAIL: tests/ci/release-epochs-append-only.py rc=$r" | tee -a "$SUM"; exit 1; }
+# the release gate of the early /var key enrollment (images/debian/tools/selfenroll-gate.py: fixtures, no build)
+r=0; pipe_rc "$T/selfenroll-gate-selftest.txt" python3 -I images/debian/tools/selfenroll-gate.py --selftest || r=$?
+{ echo '```'; tail -n 1 "$T/selfenroll-gate-selftest.txt"; echo '```'; } >> "$SUM"
+[ $r = 0 ] || { echo "SELFTEST FAIL: images/debian/tools/selfenroll-gate.py --selftest rc=$r" | tee -a "$SUM"; exit 1; }
+# the dbx history gate on its fixtures and synthetic images (images/debian/tools/sb-history-gate.py --selftest), and the
+# history directory of lab builds as tests/lib/lab-dbx-history.sh writes it, through that gate (no build, no image).
+# Each must exit 0 AND end with "<NAME> SELFTEST PASS n/n" (n > 0): a run that stops early or counts no cell fails
+sl_pass() { # sl_pass <NAME> <line>: the line is exactly "<NAME> SELFTEST PASS n/n" with n > 0
+  local w=$1 l=$2 n
+  [[ $l == "$w SELFTEST PASS "* ]] || return 1
+  n=${l#"$w SELFTEST PASS "}
+  [[ $n =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] && [ "${BASH_REMATCH[1]}" = "${BASH_REMATCH[2]}" ]
+}
+sl() { # sl <log> <NAME> <command...>: the selftest, its last line checked
+  local f=$1 w=$2 r=0 l; shift 2
+  pipe_rc "$f" "$@" || r=$?
+  l=$(tail -n 1 "$f"); { echo '```'; echo "$l"; echo '```'; } >> "$SUM"
+  [ $r = 0 ] && sl_pass "$w" "$l" ||
+    { echo "SELFTEST FAIL: $* rc=$r last line: ${l:-none}" | tee -a "$SUM"; exit 1; }
+}
+# the rule itself on fixed lines, before it is trusted: one accepted line, the others refused
+for c in "1|X SELFTEST PASS 5/5" "0|5/5" "0|X SELFTEST PASS 0/0" "0|X SELFTEST PASS 4/5" "0|X SELFTEST FAIL 5/5" \
+         "0|X SELFTEST PASS 5/5 " "0|X SELFTEST PASS 05/05" "0|Y SELFTEST PASS 5/5" "0|"; do
+  g=0; sl_pass X "${c#*|}" && g=1
+  [ "$g" = "${c%%|*}" ] || { echo "SELFTEST FAIL: the last-line rule took '${c#*|}' wrongly (want ${c%%|*}, got $g)" | tee -a "$SUM"; exit 1; }
+done
+sl "$T/sb-history-gate-selftest.txt" SB-HISTORY-GATE python3 -I images/debian/tools/sb-history-gate.py --selftest
+sl "$T/lab-dbx-history-selftest.txt" LAB-DBX-HISTORY bash tests/lib/lab-dbx-history.sh --selftest
+# the image SBOM on fixture roots (images/debian/tools/image-sbom.py --selftest, no build): the agent component carries the
+# sha256 of the shipped binary; a SHA256SUMS that is missing, a link or not that binary's fails the script
+sl "$T/image-sbom-selftest.txt" IMAGE-SBOM python3 -I images/debian/tools/image-sbom.py --selftest
+# the release summary on fixture output directories (ci/release-summary.py --selftest, no build): a missing, empty or
+# failing verdict fails its line and the script; the compare of two summaries refuses a missing, short or different one
+sl "$T/release-summary-selftest.txt" RELEASE-SUMMARY python3 -I ci/release-summary.py --selftest
+# the PE signing gate on synthetic PEs and PKCS#7 (images/debian/tools/pe-signing-gate.py --selftest, no build): signingTime
+# == SOURCE_DATE_EPOCH and our signer in every signed PE, the kernel's two signatures, the compare, the ukify log, the
+# signing control
+sl "$T/pe-signing-gate-selftest.txt" PE-SIGNING python3 -I images/debian/tools/pe-signing-gate.py --selftest
+# the harness history (tests/lib/dbx_history.py: one payload signed by a throwaway key, the input gate on it)
+sl "$T/dbx-history-selftest.txt" DBX-HISTORY python3 -I tests/lib/dbx_history.py --selftest
+# the release lines of build-params.txt that the harness release check refuses (tests/ci/release-channel.sh --selftest:
+# written files, no build): lab_build=no and boot_images_missing=0, each exactly once; its params mode
+sl "$T/release-channel-selftest.txt" RELEASE-CHANNEL bash tests/ci/release-channel.sh --selftest
+# the first dbx history of a release build (ci/release-history.sh) and the closed keyed lists of the build manifest
+# (images/debian/tools/build-manifest.py --selftest: synthetic manifests, no build)
+sl "$T/release-history-selftest.txt" RELEASE-HISTORY bash ci/release-history.sh --selftest
+sl "$T/build-manifest-selftest.txt" BUILD-MANIFEST python3 -I images/debian/tools/build-manifest.py --selftest
+# the boot package and its gate (no build, no network, no root): foilbird-boot-efi on a throwaway dpkg root
+# (tests/ci/boot-efi-selftest.sh), the stub gate on synthetic UKIs and packages (tests/ci/stub-gate-selftest.py), the
+# work-tree check of systemd-stub/build.sh on throwaway repositories (tests/ci/worktree-status-selftest.sh)
+r=0; pipe_rc "$T/boot-efi-selftest.txt" bash tests/ci/boot-efi-selftest.sh || r=$?
+{ echo '```'; tail -n 1 "$T/boot-efi-selftest.txt"; echo '```'; } >> "$SUM"
+[ $r = 0 ] || { echo "SELFTEST FAIL: tests/ci/boot-efi-selftest.sh rc=$r" | tee -a "$SUM"; exit 1; }
+r=0; pipe_rc "$T/stub-gate-selftest.txt" python3 -I tests/ci/stub-gate-selftest.py || r=$?
+{ echo '```'; tail -n 1 "$T/stub-gate-selftest.txt"; echo '```'; } >> "$SUM"
+[ $r = 0 ] || { echo "SELFTEST FAIL: tests/ci/stub-gate-selftest.py rc=$r" | tee -a "$SUM"; exit 1; }
+r=0; pipe_rc "$T/worktree-status-selftest.txt" bash tests/ci/worktree-status-selftest.sh || r=$?
+{ echo '```'; tail -n 1 "$T/worktree-status-selftest.txt"; echo '```'; } >> "$SUM"
+[ $r = 0 ] || { echo "SELFTEST FAIL: tests/ci/worktree-status-selftest.sh rc=$r" | tee -a "$SUM"; exit 1; }
 )
 
 # the static check of the API (api/tools/check_proto.py on api/proto) and its own test (api/tools/test_check_proto.sh:
@@ -243,6 +338,31 @@ echo "PREFLIGHT kernel $(uname -r); apparmor_restrict_unprivileged_userns=$r unp
 echo "mkosi as root; user namespaces not needed, not relaxed" | tee -a "$SUM"
 echo "pins (ci/run-stage.sh): mkosi $MKOSI_TAG $MKOSI_COMMIT; tools image $DEBIAN_IMAGE" | tee -a "$SUM"
 echo "locale of the job: LANG=${LANG:-unset} LC_ALL=${LC_ALL:-unset} LC_COLLATE=${LC_COLLATE:-unset} (sorting in this script: LC_ALL=C)" | tee -a "$SUM"
+# the runner of the job, one line (GitHub sets ImageOS/ImageVersion; unset on another host)
+echo "runner: nproc=$(nproc 2>/dev/null || echo n/a) MemTotal=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo n/a)kB image=${ImageOS:-unset} ${ImageVersion:-unset}" | tee -a "$SUM"
+)
+
+# harness: release 4 is a transition release; build-image.sh keeps the previous PCR key and the ukify wrapper in a
+# directory on /dev/shm of the host and mkosi runs the wrapper from there. That /dev/shm must be tmpfs, not mounted
+# noexec, and run a script put there: checked here, before the agent build, so the job stops at once instead of in
+# release 4. SHM_DIR: the directory checked (default /dev/shm; another one only to test this step)
+step_shm() (
+set -euo pipefail
+dir=${SHM_DIR:-/dev/shm}
+fs=$(stat -f -c %T -- "$dir" 2>/dev/null) || fs=none
+op=$(findmnt -no OPTIONS --target "$dir" 2>/dev/null) || op=
+echo "SHM $dir: fs $fs, options ${op:-none}" | tee -a "$SUM"
+why=
+[ "$fs" = tmpfs ] || why="not tmpfs (fs $fs)"
+case ",$op," in *,noexec,*) why="${why:+$why; }noexec" ;; esac
+if d=$(mktemp -d -p "$dir" shm-check.XXXXXX); then
+  : "${d:?}"; trap 'rm -rf --one-file-system -- "$d"' EXIT
+  printf '#!/bin/sh\necho ok\n' > "$d/x"; chmod 0700 "$d/x"
+  out=$("$d/x" 2>/dev/null) || out=
+  [ "$out" = ok ] || why="${why:+$why; }exec probe failed"
+else why="${why:+$why; }not writable"; fi
+[ -z "$why" ] || { echo "SHM FAIL dev/shm not exec-capable: $dir: $why" | tee -a "$SUM"; exit 1; }
+echo "SHM PASS $dir: tmpfs, exec ok" | tee -a "$SUM"
 )
 
 # the agent on the pinned toolchain: install-tools, cargo test x3, build-release -> $T/dist. The whole agent build runs
@@ -361,8 +481,9 @@ echo "runner disk: free on / $before -> $(df -h / | awk 'NR==2{print $4}')$kept"
 step_host() (
 set -eo pipefail
 set -euo pipefail
-# erofs-utils: fsck.erofs for lab-gate and build-manifest.py (they read the /usr image after the build)
-pk="uidmap debian-archive-keyring python3 git gnupg openssl erofs-utils"
+# erofs-utils: fsck.erofs for lab-gate, cred-gate.py and build-manifest.py (they read the /usr image after the build);
+# zstd: cred-gate.py unpacks the initrd of the UKI; mtools: build-image.sh reads the ESP of the .raw (mcopy) for the stub gate
+pk="uidmap debian-archive-keyring python3 git gnupg openssl erofs-utils zstd mtools"
 if [ "${NL_SHARED_HOST:-0}" = 1 ]; then r=0; host_has $pk || r=$?; [ $r = 0 ] || { echo "HOST FAIL: shared host packages" | tee -a "$SUM"; exit 1; }
 else
 r=0; sudo apt-get update -q >/dev/null || r=$?
@@ -523,6 +644,22 @@ else echo "LOCK STAGE FAIL: see the lines above" | tee -a "$SUM"; fi
 exit 1
 )
 
+# the Debian source of the boot package foilbird-boot-efi: the three files of images/debian/patches/systemd/BASE, from
+# snapshot.debian.org only, each under its name only after its sha256 matched BASE (tools/stub-source.py fetch), staged
+# where systemd-stub/build.sh reads it (systemd-stub/in, ignored by git); build-all.sh and build.sh verify it again
+# offline. In the same job as the image (no upload, no cache): the package is built from it in every image build
+step_stubsrc() (
+set -eo pipefail
+set -uo pipefail
+cd "$TOP"
+in=images/debian/systemd-stub/in
+r=0; python3 -I images/debian/tools/stub-source.py fetch --cache "$in" > "$T/stubsrc.txt" 2>&1 || r=$?
+cat "$T/stubsrc.txt"
+[ $r != 75 ] || { echo "SNAPSHOT UNAVAILABLE: the Debian source of the boot package (run did not take place)" | tee -a "$SUM"; exit 75; }
+[ $r = 0 ] || { echo "STUB SOURCE FAIL: stub-source.py fetch rc=$r: $(tail -n 1 "$T/stubsrc.txt")" | tee -a "$SUM"; exit 1; }
+{ echo "boot package source: $(tail -n 1 "$T/stubsrc.txt"), staged in $in/systemd-source"; echo '```'; (cd "$in/systemd-source" && sha256sum -- *); echo '```'; } | tee -a "$SUM"
+)
+
 # the image (cp|gpu) by build-all.sh from the committed locks, TEST keys; gates, manifest, summary
 step_image() (
 set -eo pipefail
@@ -591,10 +728,28 @@ tests/lib/keys.sh gen "$keys" > "$T/keys.txt" && tests/lib/keys.sh check "$keys"
 { echo "TEST keys (ephemeral, tmpfs, this job only):"; echo '```'; cat "$T/keys.txt"; echo '```'; } >> "$SUM"
 df -h / "$T" | tail -n +2
 # the build: build-all.sh runs as the runner user; mkosi entries under sudo env (mkosi as root)
-# harness: release 1 of the harness = variant cp with the harness epoch table (tests/README.md)
-variant=$STAGE; hx=(); [ "$STAGE" = harness ] && { variant=cp; hx=(--release-epochs 1:1,2:4); }
+# release builds (cp, gpu): release 5, the first one of PCR key epoch 2 (images/debian/mkosi/release-epochs), its key
+# pcr-e2; ci/offline.sh builds the same release. harness: release 1 of the harness = variant cp with the harness epoch
+# table (tests/README.md)
+variant=$STAGE; rel=(--version 5 --epoch 2 --min-version 5 --pcr pcr-e2)
+# release builds carry the first dbx history of a deployment: empty, no payload (ci/release-history.sh), with the boot rows
+# of this build (build-all.sh writes boot-images) -> build-params boot_images_missing=0; ci/offline.sh gives B the same
+if [ "$STAGE" != harness ]; then
+  mkdir -p "$T/sbh"
+  ci/release-history.sh first "$T/sbh/5" | tee -a "$SUM" || { echo "RELEASE HISTORY FAIL: ci/release-history.sh first" | tee -a "$SUM"; exit 1; }
+  rel+=(--secureboot-history "$T/sbh/5" --secureboot-history-prev none --first-history --secureboot-boot-rows)
+fi
+# harness: release 1 carries the dbx history of the harness (tests/lib/dbx_history.py first: one TEST payload, since=1);
+# releases 2-4 the same rows (step_harness_rel), so 90-dbx can post on 2 with 1 on the other slot
+if [ "$STAGE" = harness ]; then
+  variant=cp; mkdir -p "$T/sbh"
+  python3 -I tests/lib/dbx_history.py first --keys "$keys" --version 1 --out "$T/sbh/1" | tee -a "$SUM" ||
+    { echo "HARNESS HISTORY FAIL: dbx_history.py first" | tee -a "$SUM"; exit 1; }
+  rel=(--version 1 --epoch 1 --min-version 1 --release-epochs 1:1,2:4:prev --secureboot-history "$T/sbh/1"
+       --secureboot-history-prev none --first-history --secureboot-boot-rows)
+fi
 TOOLS_EXEC="$X" SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" images/debian/tools/build-all.sh \
-  --profile profiles/k8s-worker --variant "$variant" --version 1 --epoch 1 --min-version 1 "${hx[@]}" \
+  --profile profiles/k8s-worker --variant "$variant" "${rel[@]}" \
   --keys "$keys" --agent-dist "$T/dist" --cache "$cache" --output-dir "$out" > "$T/build.log" 2>&1; rc=$?
 df -h / | tail -n +2
 tail -n 60 "$T/build.log"
@@ -614,8 +769,14 @@ live=$(sed -n 's/^LIVE //p' "$T/sources.txt")
   else echo "live mirror: 0 apt lines outside the snapshot and file:/srv/apt-pin"; fi
 } | tee -a "$SUM"
 [ "${live:-0}" = 0 ] || [ $rc != 0 ] || rc=1
+# the release gate of the early /var key enrollment on this build (images/debian/tools/selfenroll-gate.py: signed for the
+# early phases only, by the manifest and the PCR epoch gate's reading of the UKI; the enrollment unit and its program)
+if [ $rc = 0 ]; then
+  r=0; pipe_rc "$T/selfenroll-gate.txt" python3 -I images/debian/tools/selfenroll-gate.py --out-dir "$out" || r=$?
+  tail -n 1 "$T/selfenroll-gate.txt" | tee -a "$SUM"; [ $r = 0 ] || rc=1
+fi
 {
-  echo "build-all.sh rc=$rc (profile k8s-worker, variant $STAGE, version 1, SOURCE_DATE_EPOCH $(git log -1 --format=%ct))"
+  echo "build-all.sh rc=$rc (profile k8s-worker, variant $STAGE, ${rel[*]}, SOURCE_DATE_EPOCH $(git log -1 --format=%ct))"
   grep -E '^== build-all:|^build-all: |REFUSED|ERROR' "$B" | head -n 30
   echo "apt Get/Hit from snapshot.debian.org: $(grep -c -E '^(Get|Hit):[0-9]+ https://snapshot\.debian\.org' "$B")"
   echo "apt Get/Hit from any other host: $(grep -E '^(Get|Hit):[0-9]+ (https?|ftp)://' "$B" | grep -v -c 'https://snapshot\.debian\.org')"
@@ -627,7 +788,21 @@ live=$(sed -n 's/^LIVE //p' "$T/sources.txt")
   echo "apt-pin sandbox source used (file:/srv/apt-pin): $(grep -c 'file:/srv/apt-pin' "$B"), sets: $(grep -o 'file:/srv/apt-pin/[a-z0-9-]*' "$B" | LC_ALL=C sort -u | tr '\n' ' ')"
   [ -f "$out/build-params.txt" ] && { echo '```'; cat "$out/build-params.txt"; echo '```'; }
   [ -f "$out/lab-gate.txt" ] && echo "lab-gate: $(tail -n 1 "$out/lab-gate.txt")"
+  # the boot package built in this job against the one written in the tree (the stub gate of build-image.sh refuses
+  # another; printed here so the runner's sha256 is read without the log)
+  for d in images/debian/systemd-stub/out/foilbird-boot-efi_*_amd64.deb; do
+    [ -f "$d" ] || { echo "boot package: none built"; continue; }
+    h=$(sha256sum < "$d" | cut -c1-64); w=$(awk -v n="${d##*/}" '$2 == n {print $1}' images/debian/patches/systemd/DEB_SHA256)
+    echo "boot package ${d##*/} sha256 $h, DEB_SHA256 ${w:-none}: $([ "$h" = "$w" ] && echo EQUAL || echo DIFFERENT)"
+  done
 } | tee -a "$SUM"
+# the release summary (cred-gate among its lines), on a failed build too; it keeps a failed build's rc
+release_summary "$out" "$T/release-summary-A.txt" "$rc"; rc=$?
+# release builds: the release lines of build-params.txt, the rule of the harness channel (tests/ci/release-channel.sh params)
+if [ "$STAGE" != harness ]; then
+  pr=0; bash tests/ci/release-channel.sh params "$out/build-params.txt" > "$T/release-params-A.txt" 2>&1 || pr=$?
+  tail -n 1 "$T/release-params-A.txt" | tee -a "$SUM"; [ "$pr" = 0 ] || [ "$rc" != 0 ] || rc=1
+fi
 if [ -f "$M" ]; then
   S=$T/manifest-summary.md
   {
@@ -673,13 +848,20 @@ keys=$CI_TEST_KEYS; cache=$T/apt-cache; R=$T/rel; mkdir -p "$R"; ln -sfn "$T/out
 X="docker exec -w $PWD $DK_TOOLS"; rc=0
 for v in 2 3 4; do
   case $v in 2|3) e=1; m=1; p=pcr-e1 ;; 4) e=2; m=4; p=pcr-e2 ;; esac
-  x=(); [ $v = 3 ] && x=(--extra-tree tests/overlays/t7-broken-foil-config)
+  # 3: the T7 overlay; 4: the transition release of epoch 2, signed by pcr-e1 too (the table marks 2:4 prev)
+  x=(); [ $v = 3 ] && x=(--extra-tree tests/overlays/t7-broken-foil-config); [ $v = 4 ] && x=(--pcr-prev pcr-e1)
+  # the history of release v-1 as it went into that image, the same rows again; boot-images by build-all.sh
+  pv=$R/$((v - 1)); mkdir -p "$T/sbh"
+  python3 -I tests/lib/dbx_history.py next --prev "$pv/secureboot-history" --out "$T/sbh/$v" > "$T/sbh_$v.txt" 2>&1 ||
+    { cat "$T/sbh_$v.txt"; echo "release $v: dbx_history.py next FAIL" | tee -a "$SUM"; rc=1; break; }
+  x+=(--secureboot-history "$T/sbh/$v" --secureboot-history-prev "$pv/secureboot-history"
+      --secureboot-history-prev-manifest "$pv/build-manifest.txt" --secureboot-boot-rows)
   t0=$(date +%s)
   TOOLS_EXEC="$X" SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" images/debian/tools/build-all.sh \
-    --profile profiles/k8s-worker --variant cp --version $v --epoch $e --min-version $m --release-epochs 1:1,2:4 \
+    --profile profiles/k8s-worker --variant cp --version $v --epoch $e --min-version $m --release-epochs 1:1,2:4:prev \
     --pcr $p "${x[@]}" --image-only --keys "$keys" --agent-dist "$T/dist" --cache "$cache" \
     --output-dir "$R/$v" > "$T/build_$v.log" 2>&1; b=$?
-  echo "release $v: build-all.sh rc=$b $(( $(date +%s) - t0 ))s epoch=$e min=$m $p${x:+ T7 overlay} $(grep -E '^== build-all: slot initrd and recovery' "$T/build_$v.log" | cut -c15-) lab-gate: $(tail -n 1 "$R/$v/lab-gate.txt" 2>/dev/null)" | tee -a "$SUM"
+  echo "release $v: build-all.sh rc=$b $(( $(date +%s) - t0 ))s epoch=$e min=$m $p$([ $v = 3 ] && echo ' T7 overlay')$([ $v = 4 ] && echo ' prev pcr-e1') $(grep -E '^== build-all: slot initrd and recovery' "$T/build_$v.log" | cut -c15-) lab-gate: $(tail -n 1 "$R/$v/lab-gate.txt" 2>/dev/null) cred-gate: $(tail -n 1 "$R/$v/cred-gate.txt" 2>/dev/null)" | tee -a "$SUM"
   if [ $b != 0 ]; then
     tail -n 40 "$T/build_$v.log"
     if grep -q -E '^(Err:[0-9]+ https://snapshot\.debian\.org|[EW]: Failed to fetch https://snapshot\.debian\.org|[EW]: .*snapshot\.debian\.org.*(Could not connect|Connection timed out|Could not resolve))' "$T/build_$v.log"; then
@@ -705,15 +887,30 @@ set -uo pipefail
 echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm-harness.rules >/dev/null
 sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
 docker rm -f "$DK_TOOLS" >/dev/null 2>&1 || true   # the build's tools container; memory for the guest
-mkdir -p "$T/work"; cd "$TOP"
+mkdir -p "$T/work" "$T/work-selfcheck"; cd "$TOP"
+# the harness's own checks first, in the same container (tests/deps.txt), own WORK: tools, tool-paths, OVMF, KVM, keys,
+# swtpm, enroll-vars, the ESP bridge of vm_bridge (sfdisk + mtools); not run anywhere else before the scenarios
+src=0; ENGINE=${ENGINE:-docker} WORK="$T/work-selfcheck" make test-selfcheck-container || src=$?
+sf=$T/work-selfcheck/results.txt
+{ echo '```'; cat "$sf" 2>/dev/null || echo "no selfcheck results.txt"; echo '```'; } >> "$SUM"
+sv=FAIL; [ $src = 0 ] && tail -n 1 "$sf" | grep -q '^HARNESS PASS .* (selfcheck)' && grep -q '^TEST selfcheck host tool-paths PASS ' "$sf" \
+  && grep -q '^TEST selfcheck host keys PASS ' "$sf" && grep -q '^TEST selfcheck host bridge PASS ' "$sf" && sv=PASS
+echo "HARNESS SELFCHECK GATE $sv (make test-selfcheck-container rc=$src, $(tail -n 1 "$sf" 2>/dev/null))" | tee -a "$SUM"
+[ $sv = PASS ] || exit 1
 rc=0
 ENGINE=${ENGINE:-docker} VM_MEM=${VM_MEM:-3G} VM_SMP=${VM_SMP:-2} API_TIMEOUT=${API_TIMEOUT:-600} SETTLE=${SETTLE:-60} \
 STRICT=1 ENROLL=${ENROLL:-auto} IMAGE="$T/out/foilbird-deb_1.raw" FOILCTL="$T/dist/foilctl" KEYS="$CI_TEST_KEYS" \
-  CHANNEL="$T/channel" AGENT_SUMS="$T/dist/SHA256SUMS" WORK="$T/work" make test-container || rc=$?
+  CHANNEL="$T/channel" AGENT_SUMS="$T/dist/SHA256SUMS" DBX_PAYLOADS="$T/sbh/1/dbx" WORK="$T/work" make test-container || rc=$?
 f=$T/work/results.txt
 { echo '```'; cat "$f" 2>/dev/null || echo "no results.txt"; echo '```'; } >> "$SUM"
 cat "$f" 2>/dev/null || true
 for t in "$T"/work/logs/*/*.serial_tail.txt; do [ -f "$t" ] && { echo "--- $t"; cat "$t"; }; done
+# the raw serial console of every guest, pass or fail (tests/lib/vm.sh vm_stop copies it to $WORK/serial/): name, lines
+# and sha256 in the summary, the text in the job log with the escapes visible (cat -v)
+for t in "$T"/work/serial/*.serial.log; do [ -f "$t" ] || continue
+  echo "SERIAL $(basename "$t") lines=$(wc -l < "$t") sha256=$(sha256sum "$t" | cut -d' ' -f1)" | tee -a "$SUM"
+  echo "--- $t (raw, cat -v)"; cat -v "$t"; done
+ls "$T"/work/serial/*.serial.log > /dev/null 2>&1 || echo "SERIAL none in $T/work/serial" | tee -a "$SUM"
 if [ $rc != 0 ]; then
   for t in "$T"/work/logs/*/stage_*.txt "$T"/work/logs/*/*.final.journal.txt "$T"/work/*.final.journal.txt; do
     [ -f "$t" ] && { echo "--- $t"; tail -n 80 "$t" | cut -c1-300; }; done
@@ -780,9 +977,9 @@ run_stage() { # run_stage <stage>: the steps of build.yml for that stage, in ord
     check)     order="preflight tag oss errexit shsyntax selftest proto agent result" ;;
     selfcheck) order="preflight tag oss errexit agent host snapshot keyfacts initrd result" ;;
     lock)      order="preflight tag oss keyfacts lock" ;;
-    cp|gpu)    order="preflight tag oss agent disk host snapshot keyfacts image result" ;;
-    harness)   order="preflight tag oss agent disk host snapshot keyfacts image harness_rel harness_test result" ;;
-    offline)   order="preflight tag oss agent disk host snapshot keyfacts image offline_bundle offline_probes offline_clean offline_net offline_build offline_compare result" ;;
+    cp|gpu)    order="preflight tag oss agent disk host snapshot keyfacts stubsrc image result" ;;
+    harness)   order="preflight shm tag oss agent disk host snapshot keyfacts stubsrc image harness_rel harness_test result" ;;
+    offline)   order="preflight tag oss agent disk host snapshot keyfacts stubsrc image offline_bundle offline_probes offline_clean offline_net offline_build offline_compare result" ;;
     *) echo "run-stage.sh: unknown stage $1 (gate|selfcheck|check|lock|cp|gpu|harness|offline)" >&2; return 2 ;;
   esac
   STAGE=$1; export STAGE
@@ -829,7 +1026,7 @@ case ${1:-} in
   # the step process of run_step: the step function called here, at the top level of the script, never under || / if
   __step) n=${2:?step name}; declare -F "step_$n" >/dev/null || { echo "run-stage.sh: unknown step $n" >&2; exit 2; }; "step_$n"; exit $? ;;
   # tests/ci/run-stage-errexit.sh only: one checked helper of the image step on its own (no build)
-  __fn) case ${2:-} in nvidia_offline|provenance_summary) f=$2; shift 2; "$f" "$@"; exit $? ;; *) echo "run-stage.sh: __fn nvidia_offline|provenance_summary" >&2; exit 2 ;; esac ;;
+  __fn) case ${2:-} in nvidia_offline|provenance_summary|release_summary) f=$2; shift 2; "$f" "$@"; exit $? ;; *) echo "run-stage.sh: __fn nvidia_offline|provenance_summary|release_summary" >&2; exit 2 ;; esac ;;
   gate|selfcheck|check|lock|cp|gpu|harness|offline) run_stage "$1" ;;
   *) awk 'NR > 1 && !/^#/ {exit} NR > 1' "$0"; exit 2 ;;
 esac

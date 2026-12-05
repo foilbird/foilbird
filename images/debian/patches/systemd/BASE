@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+# systemd source the patches in this directory apply to (Debian, no Debian patches in this version).
+# tools/snapshot check and the stub .deb build refuse any other version or hash.
+version=257.13-1~deb13u1
+dsc=systemd_257.13-1~deb13u1.dsc 1b3405d671a82d1e20c9d99f52d4336aafe8543b28d04e91b7f1f586d3a667c7
+orig=systemd_257.13.orig.tar.gz 1eb7d5f9ff8a426ff880a3cded9ce819613ba8003ac5ddde9eca162f14ddabe7
+debian=systemd_257.13-1~deb13u1.debian.tar.xz 9c6e435d613b996efcdb3b7dd9a4cebaa745333a3f64dc722f3fad646f1fdc1a
+foil_version=257.13-1~deb13u1+foil1

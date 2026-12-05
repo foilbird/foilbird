@@ -1,4 +1,22 @@
 #!/bin/bash
 # Shells, interpreters and scripts are removed (and checked) by ../tools/no-interpreters.finalize (FinalizeScripts=).
 set -euo pipefail
+# foilbird-boot-efi diverted the stub and systemd-boot of systemd-boot-efi to <path>.distrib (its preinst): the image
+# carries ours only. Exactly the two diverted files, removed here; our package must be installed.
+efi="$BUILDROOT/usr/lib/systemd/boot/efi"
+[ -f "$BUILDROOT/usr/lib/foilbird/dpkg/status" ] || { echo "ERROR: $BUILDROOT/usr/lib/foilbird/dpkg/status missing (the dpkg stash of the post-installation script did not run?)" >&2; exit 1; }
+grep -q '^Package: foilbird-boot-efi$' "$BUILDROOT/usr/lib/foilbird/dpkg/status" || { echo "ERROR: foilbird-boot-efi not installed" >&2; exit 1; }
+n=$(find "$efi" -maxdepth 1 -name '*.distrib' | wc -l)
+[ "$n" = 2 ] && [ -f "$efi/linuxx64.efi.stub.distrib" ] && [ -f "$efi/systemd-bootx64.efi.distrib" ] \
+  || { echo "ERROR: $efi: want linuxx64.efi.stub.distrib and systemd-bootx64.efi.distrib, found $n *.distrib" >&2; exit 1; }
+rm -f -- "$efi/linuxx64.efi.stub.distrib" "$efi/systemd-bootx64.efi.distrib"
+[ -z "$(find "$efi" -maxdepth 1 -name '*.distrib')" ] || { echo "ERROR: *.distrib left in $efi" >&2; exit 1; }
+echo "boot EFI: removed $n .distrib (foilbird-boot-efi installed)"
+# the patched package is built for exactly one Debian systemd (patches/systemd/BASE): the systemd of this image must be
+# that version (a new snapshot with another systemd needs the patch brought to it first, never Debian's files silently)
+ver() { awk -v p="$1" -v RS= '$0 ~ "(^|\n)Package: " p "\n" { if (match($0, /\nVersion: [^\n]*/)) print substr($0, RSTART + 10, RLENGTH - 10) }' "$BUILDROOT/usr/lib/foilbird/dpkg/status"; }
+fv=$(ver foilbird-boot-efi); sv=$(ver systemd); bv=$(ver systemd-boot-efi)
+[ -n "$sv" ] && [ "${fv%+foil*}" = "$sv" ] && [ "$bv" = "$sv" ] \
+  || { echo "ERROR: foilbird-boot-efi $fv is not built for this image's systemd $sv / systemd-boot-efi $bv: bring patches/systemd to it" >&2; exit 1; }
+echo "boot EFI: foilbird-boot-efi $fv = systemd $sv"
 echo "recovery: diag helper $(stat -c %s "$BUILDROOT/usr/libexec/foil-recovery-diag") bytes"

@@ -97,7 +97,11 @@ async fn t12_ext_matrix_from_proto() {
     let stager = common::stager(common::fixtures().join("channel"), root.join("staging"), "0", mock.clone());
     let srv = start(&pki, &root, stager).await;
     let table: Vec<_> = authz::table().collect();
-    assert_eq!(table.len(), 14);
+    // every rpc of service NodeAgent in the .proto, not a literal count
+    let proto = include_str!("../../api/proto/foilbird/agent/v1alpha1/agent.proto");
+    let svc = proto.split("\nservice NodeAgent {\n").nth(1).expect("service NodeAgent").split("\n}\n").next().unwrap();
+    let rpcs = svc.lines().filter(|l| l.trim_start().starts_with("rpc ")).count();
+    assert_eq!(table.len(), rpcs);
     let ca = || vec![ExtendedKeyUsagePurpose::ClientAuth];
     for role in ["reader", "diag", "updater", "configurer", "controller", "operator"] {
         let mut c = client(&pki, srv.port, &[role], ca()).await;
@@ -137,12 +141,26 @@ async fn t12_ext_matrix_from_proto() {
 
 /// Minimal signed-looking PE32+ UKI (the agent's structural check).
 fn uki(version: &str) -> Vec<u8> {
-    let secs: [(&str, Vec<u8>); 4] = [
+    uki_signed(version, None)
+}
+
+/// PCR keys of foil-var-bind-esystest.c (KEY_S6, KEY_B) and their systemd pkfp: the keys of epochs 1 and 2 here.
+const SPKI_E1: &str = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvbCBYw6xmuE6T5BZxL2W2LInYoZkRImug279aElE+e9VhOkOv82Oi+Pn16l6h5CnUi47DvgY+hFB932e5DsyuAHRwfT+QGFc4HsuWEsfK6Bkeic1gPuLHRichoJft/CvbDQ9uL28Fe9rI/WOgjgyRrCypR31T0+1NvgQ82PwuihOFH8egVNO1IJ6ymMzJk1Iy9ovz7nY5VU6wwAMRCr1d6t/K1FUUIBmcGG0FiIWG2luGUdxrg75alun22ELHVgXtfa5E2wB/yzJwNDPWa7XDB5+IfKwNcx5DPbtNZLR5BRnU5Ofzyy6Nb5Kd4VRvF4lWDrpidTXPlc78oEoHP3s4wIDAQAB";
+const SPKI_E2: &str = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsUVLfJWuoWMeQcsrPDFoouSs89ngTdj0zTlUXen+0lKTmVIYgvELc82hlEFZbYOYAn8EX+Cz7zrQbs309NhXteyLW/P5BQyTk/Po5zQYXSvlsb0b2nRECHT6vi7E0BNF+CagGD5VZAWVm3p8cvqO3r0ePJsCh+BGxW2CPYL0pXb2TnYKYd4nzlQKt/AYlVjvDbhxkYP6SvBHsWOhAiZ174f+EIiZOqZFZ9THw+iI7UTJ1lLiPJph34PjzYg2DvucrUdqQ+hKBv2xs3KYbfi4Le2vvAqsmB9E0ekmwNcVzZ0yr48Ts1V0iyr3wSOITtZIOAMKE5W+Ls+k0pCXMcu+EwIDAQAB";
+const FP_E1: &str = "8465c283955d691a26254bbad95578fb7dded53045872496429f826940f4617f";
+
+/// A UKI with a .pcrsig: PCR 11 signatures (sha256 bank) by the key `pkfp` for two boot phases.
+fn uki_signed(version: &str, pkfp: Option<&str>) -> Vec<u8> {
+    let mut secs: Vec<(&str, Vec<u8>)> = vec![
         (".osrel", format!("ID=foilbird\nIMAGE_VERSION={version}\nFOILBIRD_PCR_EPOCH=1\n").into_bytes()),
         (".cmdline", b"usrhash=00 ro".to_vec()),
         (".linux", vec![1; 16]),
         (".initrd", vec![2; 16]),
     ];
+    if let Some(fp) = pkfp {
+        let sig = |pol: &str| format!("{{\"pcrs\":[11],\"pkfp\":\"{fp}\",\"pol\":\"{pol}\",\"sig\":\"AA==\"}}");
+        secs.push((".pcrsig", format!("{{\"sha256\":[{},{}]}}", sig("p1"), sig("p2")).into_bytes()));
+    }
     let (pe, opt_size) = (0x80usize, 240usize);
     let mut b = vec![0u8; pe + 24 + opt_size + 40 * secs.len()];
     b[0..2].copy_from_slice(b"MZ");
@@ -177,14 +195,18 @@ async fn t20_rollback_logic() {
     // booted "1" (common::stager), committed; previous "0.9" on the ESP and on disk
     // the booted, committed entry: no counter (bless removed it)
     std::fs::write(esp.join("foilbird_1.efi"), uki("1")).unwrap();
-    std::fs::write(esp.join("foilbird_0.9+3.efi"), uki("0.9")).unwrap();
+    // 0.9: a release of epoch 1, its UKI signed by the key of epoch 1; /var is LUKS2 (header report below)
+    std::fs::write(esp.join("foilbird_0.9+3.efi"), uki_signed("0.9", Some(FP_E1))).unwrap();
     std::fs::write(esp.join(rollback::RECOVERY_UKI), b"MZ").unwrap();
     for (d, n) in [("vda2", "usr_0.9"), ("vda3", "usr-verity_0.9"), ("vda4", "usr-verity-sig_0.9")] {
         std::fs::create_dir_all(paths.sys_block.join(d)).unwrap();
         std::fs::write(paths.sys_block.join(d).join("uevent"), format!("DEVTYPE=partition\nPARTNAME={n}\n")).unwrap();
     }
+    let report = root.join("header-report");
+    let tokens = |keys: &str| std::fs::write(&report, format!("schema=1\nboot_id=b1\nour_token_keys={keys}\n")).unwrap();
+    tokens(&format!("0:{SPKI_E1},1:{SPKI_E2}"));
     let mock = Arc::new(common::Mock::default());
-    let stager = common::stager_with(common::fixtures().join("channel"), root.join("staging"), "0", mock.clone(), Some(foilbird.clone()));
+    let stager = common::stager_var(common::fixtures().join("channel"), root.join("staging"), "0", mock.clone(), Some(foilbird.clone()), true, Some(report.clone()));
     let srv = start(&pki, &root, stager.clone()).await;
     let mut c = client(&pki, srv.port, &["controller"], vec![ExtendedKeyUsagePurpose::ClientAuth]).await;
     let rb = |v: &str| pb::RollbackRequest { expect_booted: Some(pb::Version { image_version: v.into() }), reason: "t20".into() };
@@ -235,10 +257,13 @@ async fn t20_rollback_logic() {
     });
     refused(c.rollback(rb("1")).await.unwrap_err(), "release 3 is staged");
     stager.state.lock().await.stage = None;
-    // the previous release's epoch (1) has no /var key slot -> refused; with it -> allowed
-    std::fs::write(foilbird.join("var-epochs"), "2\n").unwrap();
-    refused(c.rollback(rb("1")).await.unwrap_err(), "EPOCH_NOT_ENROLLED: previous release 0.9 has epoch 1");
-    std::fs::write(foilbird.join("var-epochs"), "1 2\n").unwrap();
+    // after a raise the token of epoch 1 is gone from the header: the previous release (signed by epoch 1 only) is
+    // refused; no header report of this boot -> refused with its own class; with the token -> allowed
+    tokens(&format!("1:{SPKI_E2}"));
+    refused(c.rollback(rb("1")).await.unwrap_err(), "EPOCH_NOT_ENROLLED: previous release 0.9 is signed for every boot phase by none");
+    std::fs::remove_file(&report).unwrap();
+    refused(c.rollback(rb("1")).await.unwrap_err(), "HEADER_REPORT: missing");
+    tokens(&format!("0:{SPKI_E1},1:{SPKI_E2}"));
     assert!(mock.abandons.lock().unwrap().is_empty(), "no unit started by a refusal");
 
     // T20: committed, previous present -> unit, record, reboot
@@ -712,4 +737,105 @@ async fn init_in_force_outside_the_allowlist_is_taken_unchanged() {
     assert!(e.message().contains("k8s.init: ClusterConfiguration.controllerManager: not allowed"), "{}", e.message());
     let _ = srv.stop.send(());
     srv.task.await.unwrap();
+}
+
+/// The refusal literals of the image unit foil-var-epoch@dbx-<sha256> / db-<sha256>, one per group.
+const POST_LITERALS: &[&str] = &[
+    "db-not-in-alpha5",
+    "payload-not-in-image",
+    "not-in-previous-history",
+    "other-slot-unknown",
+    "other-slot-newer",
+    "rollback-slot-other-epoch",
+    "epoch-transition-pending",
+    "not-committed",
+    "dbx-pending",
+    "stray-keyslot 4",
+    "revokes-boot-chain",
+    "revokes-boot-chain-unchecked",
+    "replay-mismatch",
+];
+
+fn post(v: &str, var: pb::SecureBootVariable, sha: &str, reason: &str) -> pb::PostSecureBootUpdateRequest {
+    pb::PostSecureBootUpdateRequest { expect_booted: Some(pb::Version { image_version: v.into() }), variable: var as i32, payload_sha256: sha.into(), reason: reason.into() }
+}
+
+/// PostSecureBootUpdate as the operator, end to end: the request's shape is refused before anything (INVALID_ARGUMENT,
+/// no unit); the facts of the node (booted, committed) are FAILED_PRECONDITION, no unit; the unit gets only the sha256
+/// (dbx or db) and its refusal reaches the caller as FAILED_PRECONDITION with its literal, one per group; a unit error
+/// is INTERNAL; done = the intent recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn post_secure_boot_update() {
+    use pb::SecureBootVariable::{Db, Dbx, Unspecified};
+    let n = rb_node("post-sb", Some("foilbird_1.efi")).await;
+    let mut c = client(&n.pki, n.srv.port, &["operator"], vec![ExtendedKeyUsagePurpose::ClientAuth]).await;
+    let sha = "0123456789abcdef".repeat(4);
+    let ops = || n.mock.key_ops.lock().unwrap().clone();
+    let (upper, short, nothex) = (sha.to_uppercase(), sha[..63].to_string(), format!("{}g", &sha[..63]));
+    let long = "x".repeat(257);
+    for (r, what) in [
+        (post("1", Dbx, &upper, ""), "upper-case sha256"),
+        (post("1", Dbx, &short, ""), "63 hex digits"),
+        (post("1", Dbx, &nothex, ""), "not hex"),
+        (post("1", Unspecified, &sha, ""), "variable UNSPECIFIED"),
+        (post("1", Dbx, &sha, &long), "reason of 257 bytes"),
+        (post("1", Dbx, &sha, "bell \u{7}"), "reason with BEL"),
+        (post("1", Dbx, &sha, "two\nlines"), "reason with a line feed"),
+    ] {
+        let e = c.post_secure_boot_update(r).await.unwrap_err();
+        assert_eq!(e.code(), Code::InvalidArgument, "{what}: {e:?}");
+    }
+    assert!(ops().is_empty(), "the shape refused before any unit: {:?}", ops());
+    let e = c.post_secure_boot_update(post("2", Dbx, &sha, "")).await.unwrap_err();
+    assert!(e.code() == Code::FailedPrecondition && e.message().contains("booted version is 1"), "{e:?}");
+    assert!(ops().is_empty(), "not booted: no unit");
+    // a reason of 256 printable bytes is taken; the unit gets dbx and the sha256 only
+    let r = c.post_secure_boot_update(post("1", Dbx, &sha, &"x".repeat(256))).await.expect("posted").into_inner();
+    assert_eq!(r.post.map(|p| p.phase), Some(pb::KeyOpPhase::Done as i32));
+    assert_eq!(ops(), vec![("dbx".to_string(), sha.clone())]);
+    // every refusal group of the unit: FAILED_PRECONDITION, the literal first
+    for lit in POST_LITERALS {
+        let var = if *lit == "db-not-in-alpha5" { Db } else { Dbx };
+        let op = if var == Db { "db" } else { "dbx" };
+        *n.mock.key_fail.lock().unwrap() = Some((op.into(), format!("refused: {lit}: detail of the unit")));
+        let e = c.post_secure_boot_update(post("1", var, &sha, "")).await.unwrap_err();
+        assert!(e.code() == Code::FailedPrecondition && e.message().starts_with(lit), "{lit}: {e:?}");
+    }
+    assert_eq!(ops().last(), Some(&("dbx".to_string(), sha.clone())));
+    assert!(ops().contains(&("db".to_string(), sha.clone())), "db reaches the unit, which refuses it");
+    // a unit error (not a refusal of its checks) is INTERNAL
+    *n.mock.key_fail.lock().unwrap() = Some(("dbx".into(), "error: cannot write the journal".into()));
+    let e = c.post_secure_boot_update(post("1", Dbx, &sha, "")).await.unwrap_err();
+    assert_eq!(e.code(), Code::Internal, "{e:?}");
+    // not committed: no unit
+    *n.mock.key_fail.lock().unwrap() = None;
+    std::fs::remove_file(n.paths.foilbird_state.join("committed/1")).unwrap();
+    let before = ops().len();
+    let e = c.post_secure_boot_update(post("1", Dbx, &sha, "")).await.unwrap_err();
+    assert!(e.code() == Code::FailedPrecondition && e.message().contains("not committed"), "{e:?}");
+    assert_eq!(ops().len(), before, "not committed: no unit");
+    // the controller may not call it (EMERGENCY: operator only)
+    let mut ctl = client(&n.pki, n.srv.port, &["controller"], vec![ExtendedKeyUsagePurpose::ClientAuth]).await;
+    let e = ctl.post_secure_boot_update(post("1", Dbx, &sha, "")).await.unwrap_err();
+    assert_eq!(e.code(), Code::PermissionDenied, "{e:?}");
+}
+
+/// StageUpdate starts the image's dbx gate before anything else: an open dbx update refuses it (FAILED_PRECONDITION
+/// with the literal, nothing staged); with none open the stage reaches its own checks.
+#[tokio::test(flavor = "multi_thread")]
+async fn stage_update_dbx_gate() {
+    let n = rb_node("stage-dbxgate", Some("foilbird_1.efi")).await;
+    let mut c = client(&n.pki, n.srv.port, &["operator"], vec![ExtendedKeyUsagePurpose::ClientAuth]).await;
+    *n.mock.key_fail.lock().unwrap() = Some(("dbxgate".into(), "refused: dbx-pending: a dbx update is at step written".into()));
+    let e = c.stage_update(pb::StageUpdateRequest { target: Some(pb::Version { image_version: "2".into() }) }).await.unwrap_err();
+    assert!(e.code() == Code::FailedPrecondition && e.message().starts_with("dbx-pending"), "{e:?}");
+    let st = c.get_update_status(pb::GetUpdateStatusRequest {}).await.unwrap().into_inner();
+    assert!(st.stage.is_none(), "nothing staged: {:?}", st.stage);
+    assert_eq!(n.mock.key_ops.lock().unwrap().clone(), vec![("dbxgate".to_string(), "booted".to_string())]);
+    assert!(n.mock.installs.lock().unwrap().is_empty());
+    // closed or absent: the stage goes on to its own checks (0 is older than the booted release)
+    *n.mock.key_fail.lock().unwrap() = None;
+    let e = c.stage_update(pb::StageUpdateRequest { target: Some(pb::Version { image_version: "0".into() }) }).await.unwrap_err();
+    assert!(e.message().contains("older than the booted"), "{e:?}");
+    assert_eq!(n.mock.key_ops.lock().unwrap().len(), 2, "the gate ran again");
 }

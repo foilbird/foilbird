@@ -36,6 +36,8 @@ prost = "0.14.6"
 regex = "1.13.1"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 ruzstd = "0.9.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 sha2 = "0.11.1"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal", "fs", "net", "time", "io-util", "sync"] }
 tonic = { version = "0.14.9", default-features = false, features = ["transport", "codegen", "router", "tls-ring"] }
@@ -49,8 +51,6 @@ zbus = { version = "6.3.0", default-features = false, features = ["tokio"] }
 
 [dev-dependencies]
 rcgen = "0.14.10"
-# tests only (agent/tests/foilctl.rs reads `foilctl -o json`); already in Cargo.lock, no new crate
-serde_json = "1.0.154"
 
 [build-dependencies]
 prost-reflect = "0.16.5"

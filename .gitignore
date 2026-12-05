@@ -26,3 +26,10 @@ apt-cache/
 nvidia-cache/
 # Verified downloads of tools/fetch-upstream.py (build inputs)
 upstream/
+# Staged Debian source of the patched systemd stub (images/debian/systemd-stub/build.sh)
+images/debian/systemd-stub/in/
+# mkosi's default tools tree of the stub build and its manifest (build outputs; ci/offline.sh bundles them, its clean
+# removes them): the two paths systemd-stub/build.sh already leaves out of its work-tree check. The tools trees of the
+# other build directories stay visible to that check
+/images/debian/systemd-stub/mkosi.tools/
+/images/debian/systemd-stub/mkosi.tools.manifest

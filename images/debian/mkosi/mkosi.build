@@ -118,6 +118,73 @@ fi
 # TPM /var key slots per PCR epoch (foil-var-epoch@.service, docs/disk-encryption.md); no shell in the image
 mkdir -p "$DESTDIR/usr/libexec"; gcc -O2 -Wall -Wextra ${FOILBIRD_VAR_EPOCH_CFLAGS:-} -o "$DESTDIR/usr/libexec/foil-var-epoch" "$SRCDIR/tools/foil-var-epoch.c"
 echo "foil-var-epoch: CFLAGS=[${FOILBIRD_VAR_EPOCH_CFLAGS:-}] (non-empty only in lab builds: -DFOILBIRD_VAR_EPOCH_LAB)"
+# unit test of its early phase (self-enrollment, the record raise reads), every build: cryptsetup and systemd-cryptenroll
+# answered from a model of the header; FAIL fails the build; the binary stays in a temp dir, never in the image
+vt=$(mktemp -d); : "${vt:?}"
+gcc -O2 -Wall -Wextra -Werror -o "$vt/varetest" "$SRCDIR/tools/foil-var-epoch-test.c" 2> "$vt/cc" || { cat "$vt/cc"; echo "foil-var-epoch varetest build FAILED"; exit 1; }
+echo "foil-var-epoch varetest gcc $(gcc -dumpfullversion) warnings $(grep -c 'warning:' "$vt/cc" || true)"
+(cd "$vt" && ./varetest "$SRCDIR/tools/fixtures/tcglog" "$SRCDIR/tools/fixtures/efivar" "$SRCDIR/tools/fixtures/sb-history" "$SRCDIR/tools/fixtures/lab-dbx-decoy") > "$vt/out" 2>&1 || { cat "$vt/out"; echo "foil-var-epoch varetest FAILED"; exit 1; }
+tail -n 1 "$vt/out"
+# the same test built as the lab image's foil-var-epoch (-DFOILBIRD_VAR_EPOCH_LAB), every build: only the lab cells (the
+# "dbx-mispredict" model and its refusals); the lab tag directory is the test's own (./vt/lab), never this host's /var
+gcc -O2 -Wall -Wextra -Werror -DFOILBIRD_VAR_EPOCH_LAB -o "$vt/varetest-lab" "$SRCDIR/tools/foil-var-epoch-test.c" 2> "$vt/cc-lab" || { cat "$vt/cc-lab"; echo "foil-var-epoch varetest (lab) build FAILED"; exit 1; }
+(cd "$vt" && ./varetest-lab "$SRCDIR/tools/fixtures/tcglog" "$SRCDIR/tools/fixtures/efivar" "$SRCDIR/tools/fixtures/sb-history" "$SRCDIR/tools/fixtures/lab-dbx-decoy") > "$vt/out-lab" 2>&1 || { cat "$vt/out-lab"; echo "foil-var-epoch varetest (lab) FAILED"; exit 1; }
+tail -n 1 "$vt/out-lab"
+# this binary is the one built here: it holds no host reset or lab path (its lab paths are the test's own). The
+# foil-var-epoch of this build is the control: a lab build holds each path, a product build none; otherwise the build fails
+case " ${FOILBIRD_VAR_EPOCH_CFLAGS:-} " in *" -DFOILBIRD_VAR_EPOCH_LAB "*) fvlab=1 ;; *) fvlab=0 ;; esac
+[ -f "$DESTDIR/usr/libexec/foil-var-epoch" ] || { echo "no foil-var-epoch to check"; exit 1; }
+for s in /proc/sysrq-trigger /run/foilbird-lab /var/lib/foilbird-lab /boot/loader/foilbird-lab.crash; do
+  c=$(grep -c -a -- "$s" "$vt/varetest-lab" || true); echo "varetest-lab: $s $c (want 0)"
+  [ "$c" = 0 ] || { echo "foil-var-epoch varetest (lab) holds the host path $s"; exit 1; }
+  c=$(grep -c -a -- "$s" "$DESTDIR/usr/libexec/foil-var-epoch" || true); [ -n "$c" ] || { echo "foil-var-epoch: no count for $s"; exit 1; }
+  if [ "$fvlab" = 1 ]; then echo "foil-var-epoch (lab build): $s $c (want >= 1)"; [ "$c" -ge 1 ] || { echo "lab foil-var-epoch lacks $s: the control fails"; exit 1; }
+  else echo "foil-var-epoch (product build): $s $c (want 0)"; [ "$c" = 0 ] || { echo "product foil-var-epoch holds the lab path $s"; exit 1; }; fi
+done
+# the lab literals of the foreign keyslot (its password, its tag, its line): a lab build holds each, a product build none
+# (the test binary holds the tag names as fixtures: no varetest-lab line for these)
+for s in lab-keyslot-without-token lab-foreign-keyslot "LAB: foreign keyslot added"; do
+  c=$(grep -c -a -- "$s" "$DESTDIR/usr/libexec/foil-var-epoch" || true); [ -n "$c" ] || { echo "foil-var-epoch: no count for $s"; exit 1; }
+  if [ "$fvlab" = 1 ]; then echo "foil-var-epoch (lab build): lab literal $s $c (want >= 1)"; [ "$c" -ge 1 ] || { echo "lab foil-var-epoch lacks $s: the control fails"; exit 1; }
+  else echo "foil-var-epoch (product build): lab literal $s $c (want 0)"; [ "$c" = 0 ] || { echo "product foil-var-epoch holds the lab literal $s"; exit 1; }; fi
+done
+rm -rf "$vt"
+# first boot /var creation and every boot unlock, bound to the TPM (foil-repart.service, foil-var-unlock.service)
+# TPM2 through libtss2-esys (in the image: esys, mu, rc, tcti-device); no tpm2-tools (it pulls libtss2-fapi and libcurl).
+# The var partition from the GPT through libblkid (libblkid1 is in the image already; libblkid-dev only here). The
+# command goes to the log: the product build never has -DFOIL_VAR_BIND_TEST
+fvb_cc=(gcc -O2 -Wall -Wextra -o "$DESTDIR/usr/libexec/foil-var-bind" "$SRCDIR/tools/foil-var-bind.c" -lblkid -ltss2-esys -ltss2-mu -ltss2-rc -ltss2-tcti-device)
+echo "foil-var-bind: ${fvb_cc[*]}"
+"${fvb_cc[@]}"
+# unit test of its TPM2 part, every build: fake Esys (a failure of each call, vectors of a real TPM); FAIL fails the
+# build. The test binary stays in a temp dir, never in the image
+et=$(mktemp -d); : "${et:?}"
+gcc -O2 -Wall -Wextra -o "$et/esystest" "$SRCDIR/tools/foil-var-bind-esystest.c" -lblkid -ltss2-mu -ltss2-rc
+(cd "$et" && ./esystest) > "$et/out" 2>&1 || { cat "$et/out"; echo "foil-var-bind esystest FAILED"; exit 1; }
+tail -n 1 "$et/out"
+# unit test of its var partition lookup, every build: GPT images written by the test, a fake sysfs tree, the real libblkid
+# with injected failures (--wrap); FAIL fails the build; the binary stays in the temp dir
+fvb_wrap=-Wl,--wrap=blkid_new_probe,--wrap=blkid_probe_set_device,--wrap=blkid_do_safeprobe,--wrap=blkid_probe_get_partitions,--wrap=blkid_partition_get_partno
+gcc -O2 -Wall -Wextra -o "$et/gpttest" "$SRCDIR/tools/foil-var-bind-gpttest.c" "$fvb_wrap" -lblkid -ltss2-esys -ltss2-mu -ltss2-rc -ltss2-tcti-device
+(cd "$et" && ./gpttest) > "$et/gout" 2>&1 || { cat "$et/gout"; echo "foil-var-bind gpttest FAILED"; exit 1; }
+tail -n 1 "$et/gout"; rm -rf "$et"
+# unit test of the PCR 7 event log parser and replay (foil-tcglog.h), every build: real OVMF logs of a lab VM with the
+# TPM's PCR 7 (tools/fixtures/tcglog) and synthetic faults; -Werror (the image gcc may differ from a host gcc); FAIL
+# fails the build; the binary stays in a temp dir
+tt=$(mktemp -d); : "${tt:?}"
+gcc -O2 -Wall -Wextra -Werror -o "$tt/tcglogtest" "$SRCDIR/tools/foil-tcglog-test.c" 2> "$tt/cc" || { cat "$tt/cc"; echo "foil-tcglog tcglogtest build FAILED"; exit 1; }
+echo "foil-tcglog tcglogtest gcc $(gcc -dumpfullversion) warnings $(grep -c 'warning:' "$tt/cc" || true)"
+(cd "$tt" && ./tcglogtest "$SRCDIR/tools/fixtures/tcglog") > "$tt/out" 2>&1 || { cat "$tt/out"; echo "foil-tcglog tcglogtest FAILED"; exit 1; }
+tail -n 1 "$tt/out"; rm -rf "$tt"
+# unit test of the authenticated APPEND of dbx (foil-efivar.h), every build: the APPEND model and the PCR 7 prediction on
+# the same lab VM boots (tools/fixtures/tcglog + the payloads in tools/fixtures/efivar), every refusal, and the one write
+# through efivarfs on a directory in the temp dir behind the test's own hooks (never the real efivarfs); FAIL fails the
+# build; -Werror as above; the binary stays in a temp dir
+ft=$(mktemp -d); : "${ft:?}"
+gcc -O2 -Wall -Wextra -Werror -o "$ft/efivartest" "$SRCDIR/tools/foil-efivar-test.c" 2> "$ft/cc" || { cat "$ft/cc"; echo "foil-efivar efivartest build FAILED"; exit 1; }
+echo "foil-efivar efivartest gcc $(gcc -dumpfullversion) warnings $(grep -c 'warning:' "$ft/cc" || true)"
+(cd "$ft" && ./efivartest "$SRCDIR/tools/fixtures/tcglog" "$SRCDIR/tools/fixtures/efivar") > "$ft/out" 2>&1 || { cat "$ft/out"; echo "foil-efivar efivartest FAILED"; exit 1; }
+tail -n 1 "$ft/out"; rm -rf "$ft"
 [ "${FOILBIRD_POC_CHECKS:-}" != 1 ] || for f in "$DESTDIR"/usr/lib/foil-poc-check/*.ko; do echo "$(basename "$f") signer=[$(modinfo -F signer "$f")]"; done
 # Historical matrix (only when 03_run_b.sh put older header sets into nvsrc/hdr/<kver>/): DKMS-build the same NVIDIA
 # version against previous trixie-security kernels; nothing from this goes to the image.

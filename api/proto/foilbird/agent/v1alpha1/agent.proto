@@ -127,6 +127,16 @@ service NodeAgent {
     option (foilbird.agent.v1alpha1.access) = ACCESS_LEVEL_DESTRUCTIVE;
     option (foilbird.agent.v1alpha1.roles) = ROLE_OPERATOR;
   }
+  // Post a Secure Boot dbx update that the booted image carries, named by the
+  // sha256 of its payload (never bytes). The image's unit checks it (commit,
+  // no epoch transition or open update, the image's history, the A/B slot,
+  // the boot chain) and records the intent; the early phase of the next boot
+  // applies it. db is refused in this release line. Operator only, never
+  // published to MCP, hence EMERGENCY.
+  rpc PostSecureBootUpdate(PostSecureBootUpdateRequest) returns (PostSecureBootUpdateResponse) {
+    option (foilbird.agent.v1alpha1.access) = ACCESS_LEVEL_EMERGENCY;
+    option (foilbird.agent.v1alpha1.roles) = ROLE_OPERATOR;
+  }
   // Reboot the node (into the staged slot if one is installed). Refused while
   // a stage enrolls or installs, and with expect_staged while it downloads.
   rpc Reboot(RebootRequest) returns (RebootResponse) {
@@ -245,6 +255,54 @@ message GetHealthResponse {
   CheckStatus overall = 1;
   repeated HealthCheck checks = 2;
   BootState boot = 3;
+  // The /var key records of this boot (docs/disk-encryption.md), as the node
+  // wrote them. Always set; a record not written yet is ABSENT, so a caller
+  // can wait for it.
+  VarProtectionRecords var_protection = 4;
+}
+
+// State of one record of the node (root-only key=value file under /run).
+enum RecordState {
+  RECORD_STATE_UNSPECIFIED = 0;
+  RECORD_STATE_ABSENT = 1;     // no record: its writer has not run this boot
+  RECORD_STATE_OTHER_BOOT = 2; // a record of an earlier boot: not reported
+  RECORD_STATE_PRESENT = 3;    // a record of this boot: its fields are set
+  RECORD_STATE_INVALID = 4;    // unreadable, a key twice or not UTF-8, no boot_id, other schema
+}
+
+message VarProtectionRecords {
+  // The test after the sysinit phase that the TPM no longer opens /var
+  // (foil-var-epoch sync-booted, /run/foilbird/var-epoch/runtime).
+  RecordState runtime_state = 1;
+  VarRuntimeRecord runtime = 2; // set only when runtime_state is PRESENT
+  // How /var was opened this boot (foil-var-bind, /run/foilbird/var-bind).
+  RecordState bind_state = 3;
+  VarBindRecord bind = 4;       // set only when bind_state is PRESENT
+  // Why a record is INVALID ("" in any other state): "read: <error>",
+  // "duplicate: <key>", "not utf-8: <key>", "node boot_id unreadable",
+  // "no boot_id", "schema <found>".
+  string runtime_error = 5;
+  string bind_error = 6;
+}
+
+// Values as the record has them: "" = none, flags "yes" | "no".
+message VarRuntimeRecord {
+  string boot_id = 1;
+  string verdict = 2;              // refused | opens | error
+  string reason = 3;               // pcrsig-nomatch | tpm-refused | timeout | no-token | other | ""
+  string token_id = 4;             // the LUKS2 token tested
+  string token_key_epoch = 5;      // the epoch of its PCR key
+  string token_in_header = 6;
+  string token_ours = 7;           // its policy is the one the node enrolls
+  string opened_by_this_token = 8; // /var was opened with it this boot
+  string probe_rc = 9;             // exit code of the test
+  string probe_err = 10;           // its error line, at most 160 bytes
+}
+
+message VarBindRecord {
+  string boot_id = 1;
+  string opened_token = 2; // the LUKS2 token /var was opened with
+  string opened_key = 3;   // sha256 of the DER SPKI of its PCR key (hex)
 }
 
 // Boot confirmation (decision 0003). The agent itself confirms the boot when
@@ -578,6 +636,10 @@ enum StageError {
   // the download did not finish within the agent's download deadline, or
   // stayed below its minimum rate after the retries (agent/README.md)
   STAGE_ERROR_DEADLINE = 14;
+  // the image's report of the /var LUKS2 header is missing, of another boot
+  // or not understood: the release's keys cannot be checked against the
+  // node's tokens, nothing is staged (agent/README.md)
+  STAGE_ERROR_HEADER_REPORT = 15;
 }
 
 message StageStatus {
@@ -682,6 +744,31 @@ message RaiseMinVersionRequest {
 message RaiseMinVersionResponse {
   Version min_version = 1; // floor after the raise
   KeyOperation raise = 2;
+}
+
+// ---------------------------------------------------------------- PostSecureBootUpdate
+
+enum SecureBootVariable {
+  SECURE_BOOT_VARIABLE_UNSPECIFIED = 0; // invalid
+  SECURE_BOOT_VARIABLE_DB = 1;          // refused by the image in this release line
+  SECURE_BOOT_VARIABLE_DBX = 2;
+}
+
+message PostSecureBootUpdateRequest {
+  // The agent refuses (FAILED_PRECONDITION) unless this is the booted version.
+  Version expect_booted = 1;
+  SecureBootVariable variable = 2;
+  // 64 lowercase hex digits: the name of a payload the booted image carries.
+  string payload_sha256 = 3;
+  // Free text for the audit log, never interpreted: at most 256 bytes,
+  // printable (no control characters), else INVALID_ARGUMENT.
+  string reason = 4;
+}
+
+message PostSecureBootUpdateResponse {
+  // Done: the intent is recorded. A refusal of the image's checks is
+  // FAILED_PRECONDITION with its literal; a failure of the unit INTERNAL.
+  KeyOperation post = 1;
 }
 
 // ---------------------------------------------------------------- Reboot

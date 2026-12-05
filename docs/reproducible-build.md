@@ -13,7 +13,8 @@ a third-party `InRelease` as fetched ([Expected differences](#expected-differenc
   `keyed` lines are signed files and key material, never a fetched date.
 - **The recorded inputs** (`input` lines of the build manifest) are strict, except the fetched fields of the
   third-party repository metadata, which are `keyed inrelease` lines from a closed list
-  ([decision 0017](decisions/0017-third-party-repository-metadata.md)).
+  ([decision 0017](decisions/0017-third-party-repository-metadata.md)), and the boot-images list of the dbx history, a
+  `keyed input` line (the closed set `KEYED_INPUTS`: its recovery row depends on the db key).
 
 Debian `.deb` files are not pinned by sha256 in this tree: they come from one `snapshot.debian.org` timestamp, which
 does not change, through apt's own check against the Debian archive keys.
@@ -93,6 +94,7 @@ manifest run as the user.
 | agent build tools | `CARGO_AUDITABLE_VERSION`, `CARGO_CYCLONEDX_VERSION` in `agent/build-release.sh` | change the version: a new tools set directory (see below) |
 | agent C toolchain (CI) | `agent/c-toolchain.pins`; the image `DEBIAN_IMAGE` in `ci/run-stage.sh` | a new snapshot with other versions fails the agent step by name: change the pins in a commit of their own, rebuild the dist |
 | partition UUIDs, mtimes | `--seed` = uuid5(profile:version), `SOURCE_DATE_EPOCH` = commit time | — |
+| the signing tool | `patches/systemd/SBSIGN_SHA256` (sha256 of `systemd-stub/out/sbsign/systemd-sbsign`, the efi build of the stub with `0002-sbsign-signingTime-from-SOURCE_DATE_EPOCH.patch`) | a new build of the tool on two hosts with equal output, then the new sha256 in a commit of its own |
 
 A lock is never taken from a run automatically: the CI `lock` stage prints it and fails on purpose; the locks are
 reviewed and committed.
@@ -139,6 +141,26 @@ A dist without `C-TOOLCHAIN` (built on a build host, outside the CI container) g
 agent in the same image with the same pins (`ci/run-stage.sh`, step `agent`). A new snapshot with other versions fails
 the agent step by package name; the pins change in a commit of their own.
 
+## Signed PEs
+
+The UKI, the kernel in it, systemd-boot and its fallback copy carry a PKCS#7 signature of the db key. The PKCS#7
+`signingTime` attribute is the build's `SOURCE_DATE_EPOCH`, not the time of the run: the images sign with our build of
+`systemd-sbsign` (Debian 257.13 plus the patch above, built by `systemd-stub/build.sh --efi` into
+`systemd-stub/out/sbsign/`), which `mkosi.conf` puts first on mkosi's search path (`ExtraSearchPaths=`,
+`SecureBootSignTool=systemd-sbsign`). It runs with the tools tree's `libsystemd-shared`, the version of
+`patches/systemd/BASE`. Checks:
+- before mkosi (`tools/sbsign-check.sh`, from `build-all.sh` and `build-image.sh`): the file has the sha256 of
+  `SBSIGN_SHA256`, nothing else is in its directory, the tools tree has no other `systemd-sbsign` on the PATH and the
+  library version of BASE; an empty directory fails (mkosi would sign with Debian's tool);
+- after mkosi (`tools/pe-signing-gate.py gate`, every build): every signed PE has our signature with `signingTime` ==
+  `SOURCE_DATE_EPOCH` and RSA (`rsaEncryption`); the kernel keeps Debian's signature first, byte-equal to the one of
+  `/usr/lib/modules/*/vmlinuz`;
+- the offline build (`ci/offline.sh`): the signed PEs of the online and the offline build are byte-equal, the tool
+  signs one input byte-equal twice and differs only in `signingTime` and the signature with another time, and ukify ran
+  the tool by its bare name.
+With the same keys and `SOURCE_DATE_EPOCH`, the signed PEs of two builds are byte-equal; this is checked on one build
+host and one CI runner type, not claimed across hosts.
+
 ## Expected differences
 
 `images/debian/tools/build-manifest.py compare A B` exits 0 when two manifests differ only in `keyed` lines:
@@ -147,6 +169,10 @@ the agent step by package name; the pins change in a commit of their own.
 - the SBOM record of the signed modules;
 - the partition images and the UKI;
 - the key fingerprints in the build parameters;
+- the PCR keys of the epochs (`/usr/lib/foilbird/pcr-keys/*.pem`);
+- the boot-images list of the dbx history, in `/usr` (`usr/share/foilbird/secureboot/boot-images`), as a build input
+  (`keyed input <sha256> boot-images`, the closed set `KEYED_INPUTS`) and its sha256 in the build parameters
+  (`boot_images_sha256`): its recovery row depends on the db key;
 - the fields of a third-party InRelease as fetched (`keyed inrelease <value> <set>:<field>`).
 
 **Third-party apt metadata.** The metadata of the third-party repositories (InRelease and their indexes) are not
@@ -170,7 +196,8 @@ Every other line — `/usr` file contents and modes, links, directories, package
 equal. Ownership is not in the manifest (an unprivileged extraction cannot read it); it is checked separately on a root
 build.
 
-Sizes (manifest v2): `keyed` partition images, the UKI and keyed `/usr` files carry their size in bytes. The size of the
+Sizes (manifest v2): `keyed` partition images, the UKI and keyed `/usr` files carry their size in bytes (a `keyed input`
+line carries none). The size of the
 `/usr` verity hash tree (`*.usr-x86-64-verity.raw`) and of the disk image (`<name>_<V>.raw`) must be equal between the
 two builds: a different size is a different layout whatever the keys. The other sizes are printed for reference. A v1
 manifest has no sizes; compare prints that and does not fail on it.

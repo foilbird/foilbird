@@ -1,0 +1,28 @@
+# No wait for the var devices once foil-var-bind create found no var partition this boot (docs/disk-encryption.md,
+# "When no token opens /var"). create writes var=absent|present|unknown to /run/foilbird/var-bind:
+#   absent   foil-agent var-absent masks var.mount, foil-var-unlock and foil-var-plain-refused in /run (this boot only),
+#            reloads, and cancels the pending jobs of dev-disk-by\x2dpartlabel-var.device and
+#            dev-disk-foilbird-var\x2dfs.device. Whatever needs /var (basic.target RequiresMountsFor=/var, a reload
+#            re-running the generators) then fails at once on the masked var.mount: no 360/480 s wait, no second round.
+#            The order mask -> reload -> cancel is the one that holds (a mask without the reload is not in effect).
+#   unknown  create could not count the var partitions: nothing is masked, the boot waits as before; one console line
+#            "foilbird: var state unknown, waiting: code=<n> reason=<token>".
+#   present, no file (create did not run: a var partition was there), another boot: the service is skipped
+#            (ExecCondition), the first boot that creates /var waits for its devices as before.
+[Unit]
+Description=No wait for the var devices when there is no var partition (foilbird)
+Documentation=file:/usr/lib/foilbird/repart.d/30-var.conf
+DefaultDependencies=no
+After=foil-repart.service
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+ConditionPathExists=/run/foilbird/var-bind
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecCondition=/usr/bin/foil-agent var-absent --check
+ExecStart=/usr/bin/foil-agent var-absent
+StandardOutput=journal+console
+StandardError=journal+console
+NoNewPrivileges=yes

@@ -14,21 +14,24 @@ make test-selfcheck            # the harness's own tools, no image (also test-se
 
 Requirements: the packages of [`deps.txt`](deps.txt) (Debian 13 names) and a usable `/dev/kvm` (without it the
 guests run under TCG, many times slower; raise `API_TIMEOUT`). No root is needed: guests use user-mode networking.
+The harness appends `/usr/sbin` and `/sbin` to `PATH` (it needs `sfdisk` from there, as a normal user; no root).
 
 ## Keys
 
 Every run uses **ephemeral TEST keys** made by [`lib/keys.sh`](lib/keys.sh) on tmpfs and removed at the end
 (`KEEP=1` keeps them): Secure Boot PK/KEK/db, two PCR policy keys (epochs 1 and 2), the release key of the channel
 (GPG), the agent PKI (CA, server certificate for `agent.test`, client certificates per role: reader, diag,
-controller, operator) and the agent's TLS material as SMBIOS type 11 credentials. The image needs none of them for
-`ENROLL=auto` (default): the guest starts in Secure Boot setup mode and the image enrolls its own db certificate.
-With `ENROLL=vars` PK, KEK and db are enrolled before the first boot, closer to a real machine; the image must then
-be built with the same db key:
+controller, operator) and the agent's TLS material as first-boot bridge files (`lib/vm.sh` writes them to the ESP of
+each fresh guest with mtools; under Secure Boot the image imports no SMBIOS or other credentials). The image needs
+none of them for `ENROLL=auto` (default): the guest starts in Secure Boot setup mode and the image enrolls its own db
+certificate. With `ENROLL=vars` PK, KEK and db are enrolled before the first boot, closer to a real machine; the
+image must then be built with the same db key:
 
 ```sh
 make test-keys KEYS=/dev/shm/k                        # once
 images/debian/build-image.sh ... --sb-key /dev/shm/k/sb/db.key --sb-cert /dev/shm/k/sb/db.crt \
-    --pcr-key /dev/shm/k/pcr/pcr-e1.key --pcr-cert /dev/shm/k/pcr/pcr-e1.crt --release-keyring /dev/shm/k/release.pgp
+    --pcr-key /dev/shm/k/pcr/pcr-e1.key --pcr-cert /dev/shm/k/pcr/pcr-e1.crt --epoch-keys /dev/shm/k/pcr/epoch-keys \
+    --release-keyring /dev/shm/k/release.pgp
 make test IMAGE=... FOILCTL=... KEYS=/dev/shm/k ENROLL=vars
 ```
 
@@ -40,7 +43,8 @@ Every check prints one line and appends it to `$WORK/results.txt`:
 
 and the run ends with `HARNESS PASS|FAIL <passed>/<checks> checks, <skipped> skipped, <seconds>s, work <dir>`; the
 exit code is 0 only when no check failed and at least one passed (`STRICT=1`: and none was skipped). Logs: `$WORK/logs/<scenario>/` (agent answers, journals, serial console with UTC
-millisecond stamps), `$WORK/inputs.txt` (sha256 of the image and foilctl, revision, QEMU and swtpm versions).
+millisecond stamps), `$WORK/serial/<node>.<generation>.serial.log` (the raw serial console of every guest, copied at
+each `vm_stop`, one file per VM directory; CI prints it), `$WORK/inputs.txt` (sha256 of the image and foilctl, revision, QEMU and swtpm versions).
 
 ## Scenarios
 
@@ -52,7 +56,8 @@ millisecond stamps), `$WORK/inputs.txt` (sha256 of the image and foilctl, revisi
 | `scenarios/40-ab.sh` | A/B 1 → 2: StageUpdate, Reboot `--expect-staged`, shutdown ≤ `MAXSHUT` s, boot check, audit line |
 | `scenarios/50-rollback.sh` | wrong `expect_booted` refused, then Rollback 2 → 1 (record `Operator`) |
 | `scenarios/60-t7.sh` | broken release 3: the node returns to 1 by itself (`BootAttemptsExhausted`), staging 3 again refused |
-| `scenarios/70-epoch.sh` | release 4 of PCR epoch 2: RaiseMinVersion (operator only, bound to the booted release), floor 4, release 1 refused, floor kept after a reboot |
+| `scenarios/70-epoch.sh` | release 4 of PCR epoch 2, the transition release: StageUpdate enrolls nothing, the first boot of 4 adds the token of its own key before sysinit (`selfenroll`), RaiseMinVersion (operator only, bound to the booted release), floor 4, release 1 refused, after a reboot the TPM refuses the token of epoch 2 after sysinit (`runtime-refused`, reason `pcrsig-nomatch`) and the floor is kept |
+| `scenarios/80-novar.sh` | `/var` not opened on a committed entry (TPM state of `n8` removed after the install): no reboot loop, console `/var not opened, code 4` only (the NV binding is gone with the TPM state), GetHealth `var-mounted` code 4 (var-unbound) and exactly one failed unit (`foil-var-unlock.service`), agent `foil-agent-novar.service`; GetConfig, GetUpdateStatus, ListUnits, ApplyConfig refused; GetHealth within 10 s; `foil-var-unlock.service` started once per boot; Reboot comes back the same way within 180 s |
 
 Scenarios 20–70 share one node, `n2`, kept between them ([`lib/node.sh`](lib/node.sh)): each one starts from the
 state the previous one leaves (config → ab → rollback → t7 → epoch) and runs the missing earlier steps first, so
@@ -72,7 +77,7 @@ the same `KEYS` (release key, Secure Boot db for `ENROLL=vars`, PCR keys `pcr-e1
 | 1 (`IMAGE`) | epoch 1, min 1, `pcr-e1` | install, config, t5 |
 | 2 (`AB_VERSION`) | the same commit, version only | ab, rollback |
 | 3 (`T7_VERSION`) | as 2 plus the extra tree [`overlays/t7-broken-foil-config`](overlays/t7-broken-foil-config) (`ExecStart=/usr/bin/false` for foil-config), given only to this build inside the harness, in no profile, never published | t7 |
-| 4 (`EPOCH_VERSION`) | PCR epoch 2 (`EPOCH`), min version 4, `pcr-e2`; epoch table of all four releases `1:1,2:4` | epoch |
+| 4 (`EPOCH_VERSION`) | PCR epoch 2 (`EPOCH`), min version 4, `pcr-e2`, a transition release: also signed by `pcr-e1` (`--pcr-prev pcr-e1`), early phases only; epoch table of all four releases `1:1,2:4:prev` | epoch |
 
 T7 in the harness fails the boot gate through foil-config (the gated `foil-config` check is Fail; not a hard failure,
 so each try waits the gate's 300 s; the rollback is expected within [900, 1080] s of the reboot with 3 attempts,
@@ -97,7 +102,8 @@ the only non-Pass, non-Skipped check may be `time-synced` with no NTP servers co
 the first join; `allowed=time-synced:pending-first-join`). Scenarios after ApplyConfig pass `--ntp` in the config (the
 product path, as the k8s runs do) and require health `Pass` without exceptions; a clock not yet synchronized (`Warn` or
 that `Pending`) is waited for up to `TIME_SYNC_WAIT` (180 s) and FAILs after it. Offline samples of these rules:
-`tests/lib/check_selftest.sh` (a step of the CI stage check).
+`tests/lib/check_selftest.sh` (a step of the CI stage check), also for the serial console: every matcher reads it through
+`ser_strip` / `ser_from` ([`lib/serial.sh`](lib/serial.sh): PID 1 colours its status lines, a raw match misses them).
 
 ## Writing a scenario
 

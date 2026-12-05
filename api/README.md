@@ -39,9 +39,14 @@
   `DESTRUCTIVE`, `EMERGENCY`. The gateway publishes MCP tools by level and never
   publishes `EMERGENCY`; `tools/check_proto.py --mcp` is the reference filter (CI checks
   that no `EMERGENCY` RPC is in its output).
-- `EMERGENCY` (`CollectDiagnostics`): the unredacted journal for an operator in an
-  emergency — read only, no paths, bounded (entries and bytes, truncation reported),
-  audited on the node. Controller and reader certificates are refused (T12).
+- `EMERGENCY`: operator only, never via MCP, and it may change state;
+  EMERGENCY includes DESTRUCTIVE confirmation (if a gateway ever proxies such an RPC, human
+  confirmation there is always required). Controller and reader certificates are refused
+  (T12). Two RPCs:
+  - `CollectDiagnostics`: the unredacted journal for an operator in an emergency — read
+    only, no paths, bounded (entries and bytes, truncation reported), audited on the node;
+  - `PostSecureBootUpdate`: posts a dbx update the booted image carries, by the sha256 of
+    its payload (never bytes); the image checks it and the next boot applies it.
 - `DIAG` (`ReadJournal`, `ReadKernelLog`) is read-only like `READ` but returns free
   text from the node. The agent redacts secrets (private keys, bootstrap tokens, JWTs,
   bearer/basic credentials, `password=`/`token=`-style values, the configured join
@@ -72,11 +77,15 @@
   `discovery.fields`, checked by `tools/check_proto.py`.
 - Boot confirmation is local (decision 0003): the agent confirms the boot when its health
   checks pass and re-arms the boot counter. There is no RPC to confirm a boot from outside.
+- Without `/var` (not opened or refused) the agent serves diagnostics only: `GetInfo`, `GetHealth`, `ReadJournal`,
+  `ReadKernelLog` and `Reboot`; every other RPC is `FAILED_PRECONDITION` after authorization. `GetHealth` names the
+  cause in `var-mounted` ([disk-encryption.md](../docs/disk-encryption.md#when-no-token-opens-var-open-question)).
+  Nothing is repaired automatically; the operator reboots or reinstalls the node (`docs/install.md`, "Reinstalling").
 
 ## Rendered configuration: `/run/foilbird/config/<name>`
-The agent (or, until it is deployed, the temporary credentials bridge) writes the applied
-configuration as files, one per name, mode 0600 for secrets and 0644 otherwise. Consumers
-read only these files.
+The agent writes the applied configuration (or, if none is applied, the configuration of
+the first-boot bridge kept on `/var`, `agent/README.md`) as files, one per name, mode 0600
+for secrets and 0644 otherwise. Consumers read only these files.
 
 | File | From | Format |
 |---|---|---|

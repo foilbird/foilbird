@@ -2,6 +2,7 @@
 //! foil-agent library: API types, configuration, system facts, gRPC service.
 
 pub mod authz;
+pub mod bridge;
 pub mod cli;
 pub mod compat;
 pub mod config;

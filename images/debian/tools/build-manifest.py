@@ -32,11 +32,15 @@ commit and snapshot can be compared by, line by line, even when they were signed
   build-manifest.py apt-inputs FILE
       the manifest lines of an apt-pin-inputs.json (as make --apt-inputs writes them): an extracted file is checked against
       the `apt-pin-inputs.json:stable`, `apt-pin-chain`, `pinned-deb` and `keyed inrelease` lines of its run's manifest
+  build-manifest.py --selftest
+      the closed keyed lists on synthetic manifests (no build): each keyed path, build-param and input of this list is an
+      expected difference, every other line stays strict, a keyed line outside the lists fails, the digest covers each
+      list. Last line "BUILD-MANIFEST SELFTEST PASS|FAIL n/m"
   build-manifest.py compare A B
       exit 0 if A and B agree on every line of a stable class and differ at most in the classes that depend on keys or
       deployment parameters (each such difference is printed with its reason); exit 1 otherwise, listing what differs
       The keyed list is CLOSED: a keyed line of either manifest that is not in KEYED (with that class), ARTIFACT or
-      BUILD_PARAMS, or a ko-signed module without its unsigned-content `usr ko` line, is a failure. Printed: keyed lines per
+      BUILD_PARAMS, a `keyed input` for a name outside KEYED_INPUTS, or a ko-signed module without its unsigned-content `usr ko` line, is a failure. Printed: keyed lines per
       class, every keyed path but the modules, and the sha256 of the closed list (a change of it is a reviewed change).
       Sizes (manifest v2): the size of the /usr verity hash tree (*.usr-x86-64-verity.raw) and of the disk image
       (<name>_<V>.raw) must be EQUAL (a different size is a different layout, whatever the keys); the sizes of the other
@@ -45,7 +49,7 @@ commit and snapshot can be compared by, line by line, even when they were signed
 Lines (`<section> <class> <value...> <name>`; sorted):
   input    param   <value> <name>          build-params.txt: debian_snapshot, source_date_epoch, seed, mkosi, version, ...;
                                            every --param (agent-toolchain:<package>)
-  input    file    <sha256> <name>         every --input file
+  input    file    <sha256> <name>         every --input file but those of KEYED_INPUTS
   input    pinned-deb <sha256> <size> <set>:<package>=<version>
                                            a third-party .deb the image installs, as the lock pins it (--apt-inputs)
   package  deb     <version> <arch> <name> the mkosi package manifest (what apt installed, with versions)
@@ -59,6 +63,7 @@ Lines (`<section> <class> <value...> <name>`; sorted):
                                            files that hold a key or the channel, partition images and the UKI (artifact);
                                            size in bytes (v2)
   keyed    ko-signed <sha256> <path>       a signed module as shipped
+  keyed    input   <sha256> <name>         an --input of KEYED_INPUTS: an input that holds a keyed row (boot-images)
   keyed    build-param <value> <name>      key fingerprints and the channel of build-params.txt
   keyed    inrelease <value> <set>:<field> a field of a third-party InRelease fetched (FETCH_FIELDS; --apt-inputs)
 Ownership is not recorded (an unprivileged extraction of the erofs image cannot read it).
@@ -91,10 +96,17 @@ KEYED = [
     # found by comparing two CI builds with different ephemeral keys: both carry the db key
     ("usr/lib/systemd/boot/efi/*.efi.signed", "db-key", "systemd-boot signed with the db key (SecureBoot=yes)"),
     ("usr/lib/verity.d/*", "db-key", "the db certificate that verifies the /usr verity signature"),
+    ("usr/lib/foilbird/pcr-keys/*.pem", "pcr-key", "the PCR keys of the epochs up to this release (build-image.sh --epoch-keys, --pcr-cert)"),
+    ("usr/share/foilbird/secureboot/boot-images", "db-key",
+     "the recovery row: Authenticode of the recovery UKI, whose .linux carries the db signature"),
 ]
 # the other keyed classes, closed as well: what make() writes and nothing else (compare refuses any other keyed line)
 ARTIFACT = re.compile(r"^[a-z0-9-]+_[0-9]+(\.efi|\.raw|\.esp\.raw|\.usr-x86-64\.raw|\.usr-x86-64-verity\.raw|\.usr-x86-64-verity-sig\.raw)$")
-BUILD_PARAMS = {"release_key", "sb_cert_sha256", "pcr_cert_sha256", "channel", "channel_ca"}
+BUILD_PARAMS = {"release_key", "sb_cert_sha256", "pcr_cert_sha256", "pcr_prev_cert_sha256", "epoch_keys_sha256", "channel",
+                "channel_ca", "boot_images_sha256"}
+# --input names whose file holds a keyed row: written as `keyed input` (boot-images: its recovery row is the Authenticode of
+# the recovery UKI, whose .linux carries the db signature). Every other input stays `input file`, compared strictly
+KEYED_INPUTS = {"boot-images"}
 KO = re.compile(r"\.ko(\.xz|\.zst|\.gz)?$")
 # the fields of apt-pin-inputs.json that come from the InRelease and the index as fetched (a third-party repository
 # re-signs its InRelease: another day, another InRelease and index; the .debs are pinned by the lock): (section, keys)
@@ -232,6 +244,11 @@ def apt_inputs_lines(d):
     return out, pinned, unpinned
 
 
+def input_line(name, path):
+    """The manifest line of one --input NAME=FILE."""
+    return "%s %s %s" % ("keyed input" if name in KEYED_INPUTS else "input file", sha256_file(path), name)
+
+
 def make(o):
     out = []
     bp = os.path.join(o.out_dir, "build-params.txt")
@@ -247,13 +264,13 @@ def make(o):
                 kvs[-1][1] += " " + w
         for k, v in kvs:
             if v:
-                c = "keyed" if k in ("release_key", "sb_cert_sha256", "pcr_cert_sha256", "channel", "channel_ca") else "input"
+                c = "keyed" if k in BUILD_PARAMS else "input"
                 out.append("%s %s %s %s" % (c, "param" if c == "input" else "build-param", v, k))
     for spec in o.input or []:
         name, _, path = spec.partition("=")
         if not path or not os.path.isfile(path):
             raise SystemExit("build-manifest: --input %s: expected NAME=FILE" % spec)
-        out.append("input file %s %s" % (sha256_file(path), name))
+        out.append(input_line(name, path))
     pinned, unpinned = [], []
     if o.apt_inputs:
         lines, pinned, unpinned = apt_inputs_lines(json.load(open(o.apt_inputs)))
@@ -353,6 +370,9 @@ def keyed_open(M):
         elif c == "inrelease":
             if name not in INRELEASE:
                 out.append("keyed inrelease %s: not a field of FETCH_FIELDS of a set of INRELEASE_SETS" % name)
+        elif c == "input":
+            if name not in KEYED_INPUTS:
+                out.append("keyed input %s: not in KEYED_INPUTS" % name)
         else:
             kc, _ = keyed_class(name)
             if kc is None:
@@ -371,8 +391,10 @@ def sized(M, k):
     return f[0], (int(f[1]) if len(f) == 2 and f[1].isdigit() else None)
 
 
-def closed_list_digest():
-    text = repr((KEYED, ARTIFACT.pattern, sorted(BUILD_PARAMS), KO.pattern, sorted(INRELEASE_SETS.items()), FETCH_FIELDS))
+def closed_list_digest(keyed_inputs=None):
+    ki = KEYED_INPUTS if keyed_inputs is None else keyed_inputs   # another set: the selftest only
+    text = repr((KEYED, ARTIFACT.pattern, sorted(BUILD_PARAMS), KO.pattern, sorted(INRELEASE_SETS.items()), FETCH_FIELDS,
+                 sorted(ki)))
     return hashlib.sha256(text.encode()).hexdigest()
 
 
@@ -390,15 +412,16 @@ def compare(a, b):
             if sec == "keyed":
                 per[c] = per.get(c, 0) + 1
         print("keyed lines %s: %d (%s)" % (tag, sum(per.values()), ", ".join("%s %d" % kv for kv in sorted(per.items()))))
-    print("closed keyed list: sha256 %s (KEYED + ARTIFACT + BUILD_PARAMS + INRELEASE_SETS/FETCH_FIELDS of this build-manifest.py)" % closed_list_digest())
+    print("closed keyed list: sha256 %s (KEYED + ARTIFACT + BUILD_PARAMS + INRELEASE_SETS/FETCH_FIELDS + KEYED_INPUTS of this build-manifest.py)" % closed_list_digest())
     for k in sorted(k for k in set(A) | set(B) if k[0] == "keyed" and k[1] not in ("ko-signed",)):
         print("keyed path %s %s" % (k[1], k[2]))
     reasons = {c: why for _, c, why in KEYED}
     reasons.update({"ko-signed": "module signature (db key)", "artifact": "signed partition or UKI",
                     "build-param": "key fingerprint or channel of the build",
+                    "input": "build input that holds a keyed row (KEYED_INPUTS)",
                     "inrelease": "third-party InRelease as fetched (re-signed upstream; the .debs pinned by the lock)"})
     # sizes (v2): strict for the verity hash tree and the disk image, for reference otherwise
-    for k in sorted(k for k in set(A) | set(B) if k[0] == "keyed" and k[1] not in ("ko-signed", "build-param", "inrelease")):
+    for k in sorted(k for k in set(A) | set(B) if k[0] == "keyed" and k[1] not in ("ko-signed", "build-param", "inrelease", "input")):
         (_, sa), (_, sb) = sized(A, k), sized(B, k)
         strict = k[1] == "artifact" and SIZE_STRICT.search(k[2]) is not None
         if sa is None or sb is None:
@@ -429,7 +452,64 @@ def compare(a, b):
     return 0 if not bad else 1
 
 
+def selftest():
+    """The closed keyed lists on synthetic manifests: (name, condition) cells; True = all passed."""
+    import contextlib
+    import io
+    td = tempfile.mkdtemp(prefix="bm-selftest.")
+    h = lambda c: c * 64
+    base = ["input param 20260101T000000Z debian_snapshot", "package deb 1.0 amd64 bash",
+            "usr file %s 0644 usr/share/foilbird/secureboot/history" % h("1"), "keyed pcr-key %s 10 usr/lib/foilbird/pcr-key.pem" % h("2"),
+            "keyed pcr-key %s 10 usr/lib/foilbird/pcr-keys/1.pem" % h("3"), "keyed db-key %s 10 usr/share/foilbird/secureboot/boot-images" % h("4"),
+            "keyed build-param %s boot_images_sha256" % h("5"), "keyed input %s boot-images" % h("6"),
+            "input file %s secureboot-history" % h("7"), "input file %s sb-dbx:x" % h("8")]
+
+    def cmp(change, both=()):   # compare(A, B) -> rc; A = base + both, B = A with the line starting change[0] -> change[1]
+        a_ = list(base) + list(both)
+        b = [change[1] if l.startswith(change[0]) else l for l in a_] if change else list(a_)
+        pa, pb = os.path.join(td, "a"), os.path.join(td, "b")
+        open(pa, "w").write("\n".join(sorted(a_)) + "\n")
+        open(pb, "w").write("\n".join(sorted(b)) + "\n")
+        with contextlib.redirect_stdout(io.StringIO()):
+            return compare(pa, pb)
+    f = os.path.join(td, "in")
+    open(f, "w").write("x\n")
+    cells = [
+        ("pcr-keys/1.pem: KEYED class pcr-key, a different one is expected (rc 0)",
+         keyed_class("usr/lib/foilbird/pcr-keys/1.pem")[0] == "pcr-key" and
+         cmp(("keyed pcr-key %s" % h("3"), "keyed pcr-key %s 10 usr/lib/foilbird/pcr-keys/1.pem" % h("a"))) == 0),
+        ("pcr-key.pem: class pcr-key as before", keyed_class("usr/lib/foilbird/pcr-key.pem")[0] == "pcr-key"),
+        ("boot-images in /usr: KEYED class db-key, a different one is expected (rc 0)",
+         keyed_class("usr/share/foilbird/secureboot/boot-images")[0] == "db-key" and
+         cmp(("keyed db-key %s" % h("4"), "keyed db-key %s 10 usr/share/foilbird/secureboot/boot-images" % h("a"))) == 0),
+        ("build-param boot_images_sha256: in BUILD_PARAMS, a different one is expected (rc 0)",
+         "boot_images_sha256" in BUILD_PARAMS and cmp(("keyed build-param", "keyed build-param %s boot_images_sha256" % h("a"))) == 0),
+        ("input boot-images: make writes `keyed input`, a different one is expected (rc 0)",
+         input_line("boot-images", f).startswith("keyed input ") and cmp(("keyed input", "keyed input %s boot-images" % h("a"))) == 0),
+        ("input secureboot-history: make writes `input file`, a different one fails (rc 1)",
+         input_line("secureboot-history", f).startswith("input file ") and
+         cmp(("input file %s secureboot-history" % h("7"), "input file %s secureboot-history" % h("a"))) == 1),
+        ("input sb-dbx:x: a different one fails (rc 1)", cmp(("input file %s sb-dbx" % h("8"), "input file %s sb-dbx:x" % h("a"))) == 1),
+        ("keyed input for another name, equal in A and B: refused by its own branch, fails (rc 1)",
+         keyed_open({("keyed", "input", "secureboot-history"): h("9")}) == ["keyed input secureboot-history: not in KEYED_INPUTS"]
+         and cmp(None, ["keyed input %s secureboot-history" % h("9")]) == 1),
+        ("history in /usr (not in KEYED): a different one fails (rc 1)",
+         keyed_class("usr/share/foilbird/secureboot/history")[0] is None and
+         cmp(("usr file", "usr file %s 0644 usr/share/foilbird/secureboot/history" % h("a"))) == 1),
+        ("the closed-list digest covers KEYED_INPUTS", closed_list_digest(KEYED_INPUTS | {"x"}) != closed_list_digest()),
+    ]
+    shutil.rmtree(td)
+    n = sum(1 for _, ok in cells if ok)
+    for name, ok in cells:
+        print("%s %s" % ("ok  " if ok else "FAIL", name))
+    print("closed keyed list: sha256 %s" % closed_list_digest())
+    print("BUILD-MANIFEST SELFTEST %s %d/%d" % ("PASS" if n == len(cells) else "FAIL", n, len(cells)))
+    return n == len(cells)
+
+
 def main():
+    if sys.argv[1:] == ["--selftest"]:
+        sys.exit(0 if selftest() else 1)
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = a.add_subparsers(dest="command", required=True)
     m = sub.add_parser("make")

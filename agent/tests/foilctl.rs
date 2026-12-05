@@ -50,6 +50,7 @@ fn quiet(out: &std::process::Output, ok_code: i32, what: &str) {
 /// A real agent (mock platform, no configuration) on a free localhost port; a reader client certificate in `cli`.
 struct Agent {
     port: u16,
+    mock: std::sync::Arc<common::Mock>,
     cli: std::path::PathBuf,
     root: std::path::PathBuf,
     stop: tokio::sync::oneshot::Sender<()>,
@@ -65,6 +66,11 @@ impl Agent {
 }
 
 async fn agent(name: &str) -> Agent {
+    agent_ou(name, "reader").await
+}
+
+/// As [`agent`], the client certificate with role `ou`; the agent's state has release 1 committed.
+async fn agent_ou(name: &str, ou: &str) -> Agent {
     let root = common::tmp(name);
     let mut p = CertificateParams::new(vec![]).unwrap();
     p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -81,7 +87,7 @@ async fn agent(name: &str) -> Agent {
     std::fs::write(tls.join("agent.tls-ca"), &ca_pem).unwrap();
     let cli = root.join("cli");
     std::fs::create_dir_all(&cli).unwrap();
-    let (ccrt, ckey) = leaf(&issuer, "client", Some("reader"), ExtendedKeyUsagePurpose::ClientAuth);
+    let (ccrt, ckey) = leaf(&issuer, "client", Some(ou), ExtendedKeyUsagePurpose::ClientAuth);
     std::fs::write(cli.join("client.crt"), ccrt).unwrap();
     std::fs::write(cli.join("client.key"), ckey).unwrap();
     std::fs::write(cli.join("ca.crt"), &ca_pem).unwrap();
@@ -92,7 +98,9 @@ async fn agent(name: &str) -> Agent {
     let paths = Paths::with_root(root.clone());
     let state = State { generation: 0, config: None, source: pb::ConfigSource::None, booted_k8s: "none".into() };
     let mock = std::sync::Arc::new(common::Mock::default());
-    let stager = common::stager(common::fixtures().join("channel"), root.join("staging"), "0", mock);
+    std::fs::create_dir_all(paths.foilbird_state.join("committed")).unwrap();
+    std::fs::write(paths.foilbird_state.join("committed/1"), "").unwrap();
+    let stager = common::stager_with(common::fixtures().join("channel"), root.join("staging"), "0", mock.clone(), Some(paths.foilbird_state.clone()));
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let srv = tokio::spawn(async move {
         server::run_incoming(paths, state, stager, None, l, &tls, async {
@@ -101,7 +109,39 @@ async fn agent(name: &str) -> Agent {
         .await
         .unwrap()
     });
-    Agent { port, cli, root, stop: tx, srv }
+    Agent { port, mock, cli, root, stop: tx, srv }
+}
+
+/// secureboot-post: without --expect-booted (the operator's confirmation), or with a variable other than dbx / db, a
+/// usage error, nothing sent; a refusal of the image (a stray keyslot of a failed enroll) reaches the operator with
+/// its literal; done prints the table.
+#[tokio::test(flavor = "multi_thread")]
+async fn secureboot_post() {
+    let a = agent_ou("foilctl-sbpost", "operator").await;
+    let (port, cli, mock) = (a.port, a.cli.clone(), a.mock.clone());
+    let sha = "ab".repeat(32);
+    let (c, s) = (cli.clone(), sha.clone());
+    let o = tokio::task::spawn_blocking(move || foilctl_args(port, &c, &["--variable", "dbx", "--sha256", &s, "secureboot-post"], false)).await.unwrap();
+    assert_eq!(o.status.code(), Some(2), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--expect-booted VERSION required"));
+    assert!(mock.key_ops.lock().unwrap().is_empty(), "nothing sent");
+    let (c, s) = (cli.clone(), sha.clone());
+    let o = tokio::task::spawn_blocking(move || foilctl_args(port, &c, &["--variable", "kek", "--sha256", &s, "--expect-booted", "1", "secureboot-post"], false)).await.unwrap();
+    assert_eq!(o.status.code(), Some(2), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--variable kek: expected one of dbx, db"));
+    assert!(mock.key_ops.lock().unwrap().is_empty(), "nothing sent");
+    *mock.key_fail.lock().unwrap() = Some(("dbx".into(), "refused: stray-keyslot 4: a keyslot a failed enroll left".into()));
+    let (c, s) = (cli.clone(), sha.clone());
+    let o = tokio::task::spawn_blocking(move || foilctl_args(port, &c, &["--variable", "dbx", "--sha256", &s, "--expect-booted", "1", "secureboot-post"], false)).await.unwrap();
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(o.status.code() == Some(1) && err.contains("FailedPrecondition") && err.contains("stray-keyslot 4"), "{:?} {err}", o.status);
+    *mock.key_fail.lock().unwrap() = None;
+    let (c, s) = (cli.clone(), sha.clone());
+    let o = tokio::task::spawn_blocking(move || foilctl_args(port, &c, &["--variable", "dbx", "--sha256", &s, "--expect-booted", "1", "--reason", "dbx 2026-12", "secureboot-post"], false)).await.unwrap();
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(o.status.success() && out.contains("NODE") && out.contains("POST") && out.contains("DONE"), "{:?} {out} {}", o.status, String::from_utf8_lossy(&o.stderr));
+    assert_eq!(mock.key_ops.lock().unwrap().last(), Some(&("dbx".to_string(), sha)));
+    a.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

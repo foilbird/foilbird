@@ -11,7 +11,10 @@
 # Lab-only code (never in a product build):
 #   lab-crash-points      agent feature: named points in the config save where the agent kills itself or hangs
 #   esp-bridge-tls        agent feature: TLS material and bridge configuration from the unauthenticated ESP
-#   FOILBIRD_VAR_EPOCH_LAB  foil-var-epoch compiled with crash points (mkosi.build FOILBIRD_VAR_EPOCH_CFLAGS)
+#   FOILBIRD_VAR_EPOCH_LAB  foil-var-epoch compiled with crash points (mkosi.build FOILBIRD_VAR_EPOCH_CFLAGS): enroll's
+#                         (/run/foilbird-lab/crash), early's self-enrollment one ("selfenroll-after-keyslot" in
+#                         /var/lib/foilbird-lab/crash) and the tags a host writes to the ESP (/boot/loader/foilbird-lab.crash,
+#                         "lab-foreign-keyslot"); any of their strings, "foilbird-lab" included, is lab code
 #   PoC boot checks       foil-poc-check (powers the machine off) and its inputs in /usr/lib/foil-poc-check (T9 test modules, one signed
 #                         with a foreign key, cuda-init): only lab builds carry them (images/debian/poc-checks,
 #                         FOILBIRD_POC_CHECKS=1). Lab: any of these files, a *.wants/ or *.requires/ entry, an "enable"
@@ -20,6 +23,10 @@
 #                         the ESP idle-timeout proof); the product image has none
 #   lab-plain-var         /usr/lib/foilbird/lab-plain-var (tests/overlays/lab-plain-var): a plain ext4 /var is mounted
 #                         instead of refused (61-foil-var.rules); the product image accepts only the TPM-bound /var
+#   lab-dbx-decoy         a payload of tests/overlays/lab-dbx-history in the image's dbx history
+#                         (/usr/share/foilbird/secureboot/dbx): a file named after one of them or with the sha256 of one.
+#                         The decoy list is read from that directory of this tree at every call (never a literal here);
+#                         a tree without it cannot be checked (exit 2). Prints the number of history files
 # Every binary must be recognized (its usage string; for esp-bridge-tls exactly one of the lab string and the product
 # witness), so that a missing, renamed or foreign file is an error, not a silent pass. Not covered: a kernel command line
 # (systemd.wants=) in a UKI.
@@ -36,9 +43,9 @@ agent() {   # agent FILE [FEATURES-file]
   b=$1; [ -f "$b" ] || die "$b: no such file (agent)"
   checked=$((checked + 1))
   has "$b" "foil-agent serve|apply-boot|boot-check" || die "$b: not a foil-agent binary (no usage string)"
-  # esp-bridge-tls: exactly one branch of tls_dir() is compiled in. The lab one keeps "... ImportCredential=agent.tls-*
-  # or <ESP dir>", the product one the refusal of TLS material on the ESP ("this build has no ESP fallback")
-  e=0; p=0; has "$b" "ImportCredential=agent.tls-* or " && e=1; has "$b" "this build has no ESP fallback" && p=1
+  # esp-bridge-tls: exactly one branch of tls_dir() is compiled in. The lab one keeps "... the bridge on /var or <ESP
+  # dir>", the product one the refusal of TLS material on the ESP ("this build has no ESP fallback")
+  e=0; p=0; has "$b" "the bridge on /var or " && e=1; has "$b" "this build has no ESP fallback" && p=1
   case $e$p in
     10) hit "$b: esp-bridge-tls (TLS from the ESP)" ;;
     01) ok "$b: no esp-bridge-tls code" ;;
@@ -66,8 +73,12 @@ var_epoch() {   # var_epoch FILE
   b=$1; [ -f "$b" ] || die "$b: no such file (foil-var-epoch)"
   checked=$((checked + 1))
   has "$b" "usage: foil-var-epoch" || die "$b: not a foil-var-epoch binary (no usage string)"
-  if has "$b" "/run/foilbird-lab/crash" || has "$b" "keyslot-without-token" || has "$b" "LAB: "; then
-    hit "$b: FOILBIRD_VAR_EPOCH_LAB (crash points in enroll/raise)"
+  # every lab string found is named on the line (in this order), so each one is shown to be looked for on its own
+  m=
+  for s in "foilbird-lab" "selfenroll-after-keyslot" "keyslot-without-token" "lab-foreign-keyslot" "LAB: "; do
+    has "$b" "$s" && m="$m${m:+, }\"$s\""
+  done
+  if [ -n "$m" ]; then hit "$b: FOILBIRD_VAR_EPOCH_LAB (crash points in enroll/raise/early): $m"
   else ok "$b: no FOILBIRD_VAR_EPOCH_LAB code"; fi
 }
 
@@ -111,6 +122,34 @@ plainvar() {   # plainvar ROOT
   if [ -e "$f" ] || [ -L "$f" ]; then hit "$f: plain /var allowed (lab: tests/overlays/lab-plain-var)"; else ok "$1: no plain /var allowance"; fi
 }
 
+# the dbx decoy of lab builds: tests/overlays/lab-dbx-history/dbx/<sha256>.auth of this tree, each named by its sha256
+decoy_dir=$(cd "$(dirname "$0")/../../.." 2>/dev/null && pwd)/tests/overlays/lab-dbx-history/dbx
+dbxdecoy() {   # dbxdecoy ROOT
+  r=$1; d=$r/usr/share/foilbird/secureboot/dbx; checked=$((checked + 1))
+  [ -d "$decoy_dir" ] || die "$decoy_dir: no such directory (the lab dbx decoy list)"
+  shas=
+  for f in "$decoy_dir"/*.auth; do
+    [ -f "$f" ] || continue
+    s=$(sha256sum < "$f" | cut -c1-64); n=${f##*/}
+    [ "$n" = "$s.auth" ] || die "$f: not named by its sha256 ($s)"
+    shas="$shas $s"
+  done
+  [ -n "$shas" ] || die "$decoy_dir: no decoy payload"
+  nf=0; nd=0
+  if [ -d "$d" ]; then
+    for f in "$d"/* "$d"/.[!.]*; do
+      [ -e "$f" ] || [ -L "$f" ] || continue
+      nf=$((nf + 1)); n=${f##*/}; c=-
+      [ -f "$f" ] && [ ! -L "$f" ] && c=$(sha256sum < "$f" | cut -c1-64)
+      for s in $shas; do
+        if [ "$n" = "$s.auth" ] || [ "$c" = "$s" ]; then hit "$f: lab dbx decoy payload (tests/overlays/lab-dbx-history)"; nd=$((nd + 1)); break; fi
+      done
+    done
+  fi
+  if [ $nd -gt 0 ]; then echo "--   $r: dbx history files $nf, lab dbx decoy $nd"
+  else ok "$r: no lab dbx decoy (dbx history files $nf)"; fi
+}
+
 root() {   # root DIR
   r=${1%/}; [ -d "$r/usr" ] || die "$r has no usr/"
   agent "$r/usr/bin/foil-agent"
@@ -118,6 +157,7 @@ root() {   # root DIR
   poc_check "$r"
   slowesp "$r"
   plainvar "$r"
+  dbxdecoy "$r"
 }
 
 [ $# -gt 0 ] || die "nothing to check (see the header of this script)"

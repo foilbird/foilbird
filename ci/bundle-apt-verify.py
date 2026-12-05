@@ -19,6 +19,11 @@ CacheDirectory (pkgcache/mkosi-cache/<key>.metadata.cache/lib/apt/lists: *_InRel
      Packages without its InRelease, no InRelease without a binary-amd64 Packages
   4. every .deb: its Package/Version/Architecture (from the file name, %3a = ':') has a stanza in a verified Packages and
      the .deb's sha256 is that stanza's; no .deb without a stanza
+  5. mkosi's local repository (PackageDirectories=, apt source file:/repository ./, lists prefix _repository_): unsigned
+     by mkosi, so outside the chain of 2-4 and pinned by the tree instead: exactly one list _repository_._Packages (no
+     InRelease: no key of the job is a trust anchor), exactly one stanza in it, the boot package of
+     images/debian/patches/systemd/DEB_SHA256 (name, Package/Version/Architecture, Filename, SHA256 = the pin); its .deb
+     in the package cache, if there, has that sha256 and the stanza's Size; any other .deb stays under 4
 
 Valid-Until is not checked: mkosi v26 runs apt with Acquire::Check-Valid-Until=false for every source (docs/ci-gitlab.md).
 """
@@ -74,11 +79,112 @@ def stanzas(path):
     return out
 
 
+REPO = "_repository_"
+REPO_PACKAGES = REPO + "._Packages"
+
+
+def deb_pin(path):
+    """The one "<sha256>  <file name>" line of patches/systemd/DEB_SHA256."""
+    pins = [l.split() for l in open(path).read().splitlines() if l.strip() and not l.startswith("#")]
+    if len(pins) != 1 or len(pins[0]) != 2 or not re.fullmatch(r"[0-9a-f]{64}", pins[0][0]):
+        raise Refused("%s: expected exactly one \"<sha256>  <file name>\" line, got %d" % (path, len(pins)))
+    return pins[0][0], pins[0][1]
+
+
+def check_repository(lists, files, arch, pinfile):
+    """Point 5: the local repository, pinned by the tree. Returns the boot .deb file name (not checked again under 4)."""
+    rf = [f for f in files if f.startswith(REPO)]
+    if not rf:
+        return None
+    if rf != [REPO_PACKAGES]:
+        raise Refused("%s: the local repository carries only %s, found %s" % (REPO, REPO_PACKAGES, rf))
+    want, name = deb_pin(pinfile)
+    m = re.match(r"^([^_]+)_([^_]+)_([^_]+)\.deb$", name)
+    if not m:
+        raise Refused("DEB_SHA256: %s is not a <package>_<version>_<arch>.deb name" % name)
+    blocks = [b for b in open(os.path.join(lists, REPO_PACKAGES), "rb").read().decode().split("\n\n") if b.strip()]
+    if len(blocks) != 1:
+        raise Refused("%s: %d stanzas, the local repository holds only the boot package %s" % (REPO_PACKAGES, len(blocks), name))
+    r = dict(re.findall(r"^([\w-]+): (.*)$", blocks[0], re.M))
+    got = (r.get("Package"), r.get("Version"), r.get("Architecture"))
+    if got != (m.group(1), m.group(2).replace("%3a", ":"), m.group(3)):
+        raise Refused("%s: stanza %s is not the boot package %s of DEB_SHA256" % (REPO_PACKAGES, got, name))
+    if os.path.basename(r.get("Filename", "")) != name:
+        raise Refused("%s: Filename %s is not %s" % (REPO_PACKAGES, r.get("Filename"), name))
+    if r.get("SHA256") != want:
+        raise Refused("%s: SHA256 %s of %s, DEB_SHA256 pins %s" % (REPO_PACKAGES, r.get("SHA256"), name, want))
+    if not re.fullmatch(r"[0-9]+", r.get("Size", "")):
+        raise Refused("%s: no Size for %s" % (REPO_PACKAGES, name))
+    deb = os.path.join(arch, name)
+    if os.path.isfile(deb):
+        if sha256(deb) != want or os.path.getsize(deb) != int(r["Size"]):
+            raise Refused("%s: sha256/size differs from DEB_SHA256 and its %s stanza" % (name, REPO_PACKAGES))
+        where = "its .deb in the package cache equal"
+    else:
+        where = "no .deb of it in the package cache"
+    print("apt-verify: %s good (unsigned local repository, pinned by DEB_SHA256: %s sha256 %s size %s; %s)" % (REPO_PACKAGES, name, want, r["Size"], where))
+    return name
+
+
+def selftest():
+    """Point 5 on generated lists (no sqv, no bundle): each case with its expected outcome."""
+    deb = b"!<arch>\nboot package of the selftest\n"
+    name = "foilbird-boot-efi_1.0-1+foil1_amd64.deb"
+    h = hashlib.sha256(deb).hexdigest()
+
+    def stanza(pkg=name, sha=h, size=len(deb), fn=None):
+        p, v, ar = pkg[:-4].split("_")
+        sz = "" if size is None else "Size: %d\n" % size
+        return "Package: %s\nVersion: %s\nArchitecture: %s\nFilename: ./%s\n%sSHA256: %s\n" % (p, v, ar, fn or pkg, sz, sha)
+    other = "foilbird-extra_1.0-1_amd64.deb"
+    cases = [  # name, Packages text, .deb in the cache (bytes or None), extra list files, expected word of the FAIL (None = pass)
+        ("pass", stanza(), deb, [], None),
+        ("pass-nodeb", stanza(), None, [], None),
+        ("extra-deb", stanza() + "\n" + stanza(other), deb, [], "2 stanzas"),
+        ("swapped-deb", stanza(), deb + b"x", [], "sha256/size differs"),
+        ("foreign-sha", stanza(sha="0" * 64), None, [], "DEB_SHA256 pins"),
+        ("local-inrelease", stanza(), deb, [REPO + "._InRelease"], "carries only"),
+        ("no-size", stanza(size=None), None, [], "no Size"),
+        ("wrong-filename", stanza(fn="foilbird-boot-efi_1.0-1+foil2_amd64.deb"), deb, [], "Filename"),
+        # one field of Package/Version/Architecture off, Filename and SHA256 still the pin's: refused by the stanza check
+        ("pkg-mismatch", stanza(pkg="foilbird-boot-efx_1.0-1+foil1_amd64.deb", fn=name), deb, [], "is not the boot package"),
+        ("ver-mismatch", stanza(pkg="foilbird-boot-efi_1.0-2+foil1_amd64.deb", fn=name), deb, [], "is not the boot package"),
+        ("arch-mismatch", stanza(pkg="foilbird-boot-efi_1.0-1+foil1_arm64.deb", fn=name), deb, [], "is not the boot package"),
+    ]
+    bad = 0
+    for cname, text, d, extra, word in cases:
+        t = tempfile.mkdtemp(prefix="apt-verify-selftest.")
+        try:
+            lists = os.path.join(t, "lists"); arch = os.path.join(t, "archives"); os.makedirs(lists); os.makedirs(arch)
+            open(os.path.join(lists, REPO_PACKAGES), "w").write(text)
+            for e in extra:
+                open(os.path.join(lists, e), "w").write("x\n")
+            if d is not None:
+                open(os.path.join(arch, name), "wb").write(d)
+            pin = os.path.join(t, "DEB_SHA256"); open(pin, "w").write("# pin\n%s  %s\n" % (h, name))
+            try:
+                check_repository(lists, sorted(os.listdir(lists)), arch, pin); err = None
+            except Refused as e:
+                err = str(e)
+        finally:
+            shutil.rmtree(t, ignore_errors=True)
+        ok = (err is None) if word is None else (err is not None and word in err)
+        bad += not ok
+        print("selftest %-16s %s (%s)" % (cname, "ok" if ok else "FAIL", err or "pass"))
+    print("result=PASS" if bad == 0 else "result=FAIL %d" % bad)
+    return bad == 0
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--bundle", required=True); ap.add_argument("--tree", required=True)
+    ap.add_argument("--selftest", action="store_true", help="point 5 on generated lists, then exit")
+    ap.add_argument("--bundle"); ap.add_argument("--tree")
     ap.add_argument("sqv", nargs=argparse.REMAINDER, help="-- then the sqv command")
     a = ap.parse_args()
+    if a.selftest:
+        sys.exit(0 if selftest() else 1)
+    if not a.bundle or not a.tree:
+        ap.error("--bundle and --tree")
     a.sqv = a.sqv[1:] if a.sqv[:1] == ["--"] else a.sqv
     if not a.sqv:
         ap.error("the sqv command after --")
@@ -144,6 +250,9 @@ def verify(a, B, T, tmp):
     sets = {s.name: s for _, ss, _ in aptpin.load_conf(confs) for s in ss}
 
     files = sorted(os.listdir(lists))
+    # 5. the local repository first: its list is not under an InRelease of 2-3
+    boot = check_repository(lists, files, arch, os.path.join(T, "images/debian/patches/systemd/DEB_SHA256"))
+    files = [f for f in files if not f.startswith(REPO)]
     irs = [f for f in files if f.endswith("_InRelease")]
     pk = [f for f in files if f.endswith("_Packages")]
     verified = {}
@@ -190,7 +299,7 @@ def verify(a, B, T, tmp):
     # 4. every .deb by its stanza
     n = 0
     for d in sorted(os.listdir(arch)):
-        if not d.endswith(".deb"):
+        if not d.endswith(".deb") or d == boot:
             continue
         m = re.match(r"^([^_]+)_([^_]+)_([^_]+)\.deb$", d)
         if not m:

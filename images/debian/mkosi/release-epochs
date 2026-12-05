@@ -2,4 +2,11 @@
 # A security release that raises the minimum starts a new epoch: append a line, never change one. mkosi.finalize refuses
 # a release whose version is outside its epoch's range or whose FOILBIRD_MIN_VERSION is below the first release of its epoch
 # (a node that raised its floor to it would let in a release that cannot open /var any more).
+# Release numbers before v1: release v1-alphaK is version K (v1-alpha1 .. v1-alpha4 = 1 .. 4, all epoch 1).
+# Every release of an epoch >= 2 raises the node's floor itself after its commit (FOILBIRD_RAISE_ON_COMMIT, mkosi.finalize).
+# An optional third column, the word prev, makes the first release of that epoch a transition release: it is signed by
+# the PCR key of the epoch before too (early phases only; build-image.sh --pcr-prev-key, tools/uki-epoch-gate.py), only
+# on a row whose epoch follows the row before by one. A row is never changed afterwards, prev included: decide it when
+# the row is appended. Append-only is checked by tests/ci/release-epochs-append-only.py.
 1 0
+2 5

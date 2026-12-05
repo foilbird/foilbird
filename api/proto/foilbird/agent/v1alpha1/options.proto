@@ -17,7 +17,9 @@ enum AccessLevel {
   ACCESS_LEVEL_READ = 1;        // no state change on the node
   ACCESS_LEVEL_OPERATE = 2;     // reversible, no effect on running workloads
   ACCESS_LEVEL_DESTRUCTIVE = 3; // affects workloads; human confirmation in the gateway
-  ACCESS_LEVEL_EMERGENCY = 4;   // operator role only, never via MCP
+  ACCESS_LEVEL_EMERGENCY = 4;   // operator role only, never via MCP; EMERGENCY includes DESTRUCTIVE confirmation
+  // EMERGENCY includes DESTRUCTIVE confirmation: an EMERGENCY RPC may change state; if a gateway
+  // ever proxies one, human confirmation there is always required.
   // Read-only, but returns free text from the node (journal, kernel log).
   // Redacted by the agent; kept apart from READ so the gateway can apply its
   // own policy to logs (who may see them, size, rate) independently of

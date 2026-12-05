@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: Apache-2.0
+[Unit]
+Description=Node agent API without /var, diagnostics only (foilbird)
+Documentation=https://github.com/foilbird/foilbird/tree/main/api
+# /var was not opened (foil-var-report.service says why): serve GetInfo, GetHealth, ReadJournal, ReadKernelLog and
+# Reboot over mTLS, refuse everything else; state under /run, nothing read from or written to /var. Nothing is repaired
+# automatically; the operator reboots or reinstalls the node. docs/disk-encryption.md, "When no token opens /var".
+After=local-fs.target var.mount foil-var-report.service network.target dbus.socket
+# no Conflicts= with foil-agent.service: both are wanted by multi-user.target, a conflict in that transaction could
+# drop the wrong job before any condition is checked; the two conditions exclude each other
+ConditionPathIsMountPoint=!/var
+# Never give up restarting (the API is the only way to the node): no start rate limit. [Unit] only; in [Service]
+# systemd ignores it with a warning.
+StartLimitIntervalSec=0
+
+[Service]
+# Not when PCR 12 is not known to be empty (foil-agent novar-allowed): a bank's tpm0 pcr-<alg>/12 not zero, none or not
+# readable, or foil-var-bind refused for PCR 12 this boot (something was then measured into the boot from outside the
+# UKI). Not without TLS material either: the bridge's TLS lives on /var and the image imports no credentials, so a
+# product node never starts this unit (the console line of foil-var-report says why: "no TLS material without /var");
+# only a lab build reads TLS from the ESP. Skipped, not failed: no restarts, no API on any boot entry
+ExecCondition=/usr/bin/foil-agent novar-allowed
+# PoC: no shell on the node; the console is the only log channel besides the API.
+StandardOutput=journal+console
+StandardError=journal+console
+Type=exec
+ExecStart=/usr/bin/foil-agent serve --no-var --listen [::]:7443
+# TLS material: /boot/loader/foilbird only in a lab build (feature esp-bridge-tls); no systemd credentials.
+Restart=always
+# a panic aborts the agent (panic = "abort"): restart after 2 s, the delay grows over 5 restarts up to 60 s (systemd >= 254)
+RestartSec=2
+RestartSteps=5
+RestartMaxDelaySec=60
+# Runs as root without capabilities: reads root-owned files, writes
+# /run/foilbird, /run/systemd/network and the timesyncd drop-in, talks to systemd over D-Bus.
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/run/foilbird -/run/systemd/network -/run/systemd/timesyncd.conf.d
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+# no: with its own UTS namespace the agent would report a stale host name
+# after hostnamed changes it (it cannot change it itself: no capabilities)
+ProtectHostname=no
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+# adjtimex(2) read-only query for the time-synced check (no CAP_SYS_TIME).
+SystemCallFilter=@system-service adjtimex
+SystemCallFilter=~@resources
+SystemCallErrorNumber=EPERM
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

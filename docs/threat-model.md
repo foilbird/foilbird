@@ -28,7 +28,7 @@ scope.
 | the channel cannot install what the release key did not sign | signed `SHA256SUMS`, checked by the agent and by the installer | D | [decision 0002](decisions/0002-update-staging.md) | T10 |
 | an older release cannot be staged or open `/var` once the floor is raised | anti-rollback floor; PCR key epochs, the raise wipes older epochs' slots | A, D | [disk-encryption.md](disk-encryption.md) | T3, T20b, harness scenario `70-epoch` |
 | a broken release does not keep the node | boot counting; the agent confirms a boot only when its health checks pass; the previous release boots after the last try | — | [decision 0003](decisions/0003-boot-loop-recovery.md), [boot-assessment.md](boot-assessment.md) | T7 (harness scenario `60-t7`) |
-| `/var` is unreadable on a stolen disk | LUKS2, one TPM2 slot, PCR 7 and a signed PCR 11 policy | C | [disk-encryption.md](disk-encryption.md) | — (the harness boot check reads that `/var` is LUKS2 bound to the TPM; no test reads a stolen disk) |
+| `/var` is unreadable on a stolen disk | LUKS2, one TPM2 slot, PCR 7 and a signed PCR 11 policy for the early boot phases only; the volume is bound to the node's TPM when it is created ([disk-encryption.md](disk-encryption.md)) | C | [disk-encryption.md](disk-encryption.md) | — (the harness boot check reads that `/var` is LUKS2 bound to the TPM; no test reads a stolen disk) |
 
 Row "no RPC executes a command" and a control plane's `k8s.init`: it is checked against an allowlist and rendered by
 the agent, not passed to `kubeadm init` as given (unit tests of `agent/src/kubeadm.rs`); the first control plane
@@ -37,9 +37,12 @@ configuration of a node needs the `operator` role (`agent/tests/authz.rs`, `firs
 of a control plane configuration. Not covered: a controller can change registry mirrors of a configured control plane;
 later image pulls of its components come from that mirror (attacker B).
 
-> **v1-alpha limitation**: row "`/var` is unreadable on a stolen disk": this holds for a disk without its machine. With
-> physical access to the node itself (disk and TPM together), refusing a plain `/var` does not yet protect it; closing
-> this needs TPM policy changes, planned ([disk-encryption.md](disk-encryption.md#disks-set-up-before-var-encryption)).
+> **Changed in v1-alpha5:** the node opens only the `/var` it created and bound to its TPM at its first boot, and after
+> the early boot phase the TPM no longer unseals `/var`
+> ([disk-encryption.md](disk-encryption.md#disks-set-up-before-var-encryption)). Verified in virtual machines only. Not
+> covered: an older signed release booted from the ESP still accepts a plain `/var` (it gets none of the node's data); a
+> rollback of dbx is not detected; root on the running node can still read the key of the open `/var` from memory;
+> attacks on the TPM bus or on memory.
 
 ## Container escape
 

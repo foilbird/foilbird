@@ -3,28 +3,39 @@
 """SBOM and third-party notices of one node image, written at the end of every image build (mkosi.finalize).
 
   image-sbom.py <image root> <out dir> [<copy dir>...]
+  image-sbom.py --selftest
 
 Reads only what is in the image root:
   usr/lib/foilbird/dpkg/status                  Debian packages (also what Trivy/Grype read on the node)
-  usr/share/doc/<package>/copyright           licences: the License: fields of machine-readable (DEP-5) files
+  usr/share/doc/<package>/copyright           licences: the License: fields of machine-readable (DEP-5) files;
+                                              for foilbird-boot-efi also its patches and Debian source files (sha256)
   usr/share/foilbird/sbom/*.json                components that are no dpkg package (containerd, runc, the Kubernetes and
                                               toolkit packages' origin and sha256, foil-k8s-env, NVIDIA open modules,
                                               NVIDIA input provenance)
   usr/share/foil-agent/sbom.cdx.json           the agent's own CycloneDX (Rust crates, cargo-cyclonedx)
+  usr/bin/foil-agent, usr/share/foil-agent/SHA256SUMS
+                                              the shipped agent binary and its line of the release SHA256SUMS: the
+                                              agent component carries sha256 of the binary (SHA-256 hash)
   usr/lib/os-release                          image id, version, profile
 Writes into <out dir> (and every <copy dir>):
   foilbird-sbom.cdx.json                        CycloneDX 1.5, deterministic: no timestamp unless SOURCE_DATE_EPOCH is set,
                                               serial number derived from the content
   THIRD-PARTY-NOTICES.txt                     every third-party component with version, licence and where its licence
                                               text is; components NVIDIA licenses are marked (not redistributed)
-Fails if a dpkg package has no copyright file or a component has no licence at all.
+Fails if a dpkg package has no copyright file or a component has no licence at all, and if the agent cannot be
+identified: one of its three files missing or not a regular file inside the root (symlink, symlinked parent), its
+SHA256SUMS not exactly one line "<sha256>  foil-agent", that sha256 not the binary's, or no agent version.
+--selftest: fixture roots run through this script; last line "IMAGE-SBOM SELFTEST PASS|FAIL n/m".
 """
 import glob
 import hashlib
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
@@ -129,6 +140,37 @@ def fragment_components(root, problems):
     return comps, prov
 
 
+BOOT_EFI = "foilbird-boot-efi"
+BOOT_EFI_DIVERTS = "/usr/lib/systemd/boot/efi/linuxx64.efi.stub /usr/lib/systemd/boot/efi/systemd-bootx64.efi"
+
+
+def boot_efi(root, deb, problems):
+    """foilbird-boot-efi: our build of two files of Debian's systemd-boot-efi from the patched Debian systemd source.
+    Its copyright file (package.sh) names the patches and the three Debian source files with sha256: they become
+    properties, the purl is ours, and systemd-boot-efi records that the two files are not Debian's."""
+    c = next((x for x in deb if x["name"] == BOOT_EFI), None)
+    if c is None:
+        return
+    text = read(os.path.join(root, "usr/share/doc", BOOT_EFI, "copyright"))
+    patches = re.findall(r"^  (\S+\.patch) ([0-9a-f]{64})$", text, re.M)
+    src = re.findall(r"^  (systemd_\S+) ([0-9a-f]{64})$", text, re.M)
+    if not patches or len(src) != 3:
+        problems.append("%s: copyright names %d patches and %d Debian source files (want >= 1 and 3)" % (
+            BOOT_EFI, len(patches), len(src)))
+        return
+    base = c["version"].rsplit("+foil", 1)[0]
+    c["purl"] = "pkg:deb/foilbird/%s@%s?arch=amd64" % (BOOT_EFI, c["version"])
+    c["supplier"] = {"name": "The Foilbird Authors"}
+    c["properties"].append({"name": "foilbird:modified-from", "value": "Debian systemd %s" % base})
+    c["properties"] += [{"name": "foilbird:patch", "value": "%s %s" % p} for p in patches]
+    c["properties"] += [{"name": "foilbird:debian-source-file", "value": "%s %s" % f} for f in src]
+    c["properties"].append({"name": "foilbird:diverts", "value": BOOT_EFI_DIVERTS})
+    for x in deb:
+        if x["name"] == "systemd-boot-efi":
+            x["properties"].append({"name": "foilbird:diverted-by", "value": "%s: %s are ours, Debian's removed" % (
+                BOOT_EFI, BOOT_EFI_DIVERTS)})
+
+
 def upstream_origins(root):
     """dpkg packages installed from third-party APT repositories: name -> (origin, sha256 of the .deb)."""
     o = {}
@@ -159,6 +201,48 @@ def agent_components(root):
     return out, top
 
 
+AGENT_BIN = "usr/bin/foil-agent"
+AGENT_SUMS = "usr/share/foil-agent/SHA256SUMS"
+AGENT_CDX = "usr/share/foil-agent/sbom.cdx.json"
+SUMS_LINE = re.compile(r"([0-9a-f]{64})  foil-agent")   # sha256sum text mode, as agent/build-release.sh writes it
+
+
+def regular_in_root(root, rel):
+    """rel is a regular file of the root itself: not a symlink, no symlinked parent (it would resolve on the build host)"""
+    p = os.path.join(root, rel)
+    return os.path.isfile(p) and not os.path.islink(p) and \
+        os.path.realpath(p) == os.path.join(os.path.realpath(root), rel)
+
+
+def agent_binary(root, top, problems):
+    """sha256 of the shipped agent binary, checked against its SHA256SUMS line and the agent's own SBOM; None and a
+    problem when the agent cannot be identified. The agent is part of every image (staged by agent/stage-image-tree.sh)."""
+    bad = [rel for rel in (AGENT_BIN, AGENT_SUMS, AGENT_CDX) if not regular_in_root(root, rel)]
+    for rel in bad:
+        problems.append("foil-agent: /%s missing or not a regular file" % rel)
+    if bad:
+        return None
+    with open(os.path.join(root, AGENT_SUMS), "rb") as f:   # bytes: a CR must stay visible
+        lines = f.read().decode("utf-8", errors="replace").split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    good = [m.group(1) for m in (SUMS_LINE.fullmatch(l) for l in lines) if m]
+    if len(good) != 1 or len(lines) != 1:
+        problems.append('foil-agent: /%s has %d line(s) "<hex>  foil-agent" and %d other line(s) (want 1 and 0)' % (
+            AGENT_SUMS, len(good), len(lines) - len(good)))
+        return None
+    with open(os.path.join(root, AGENT_BIN), "rb") as f:
+        h = hashlib.sha256(f.read()).hexdigest()
+    if good[0] != h:
+        problems.append("foil-agent: SHA256SUMS %s != sha256(/%s) %s" % (good[0], AGENT_BIN, h))
+        return None
+    v = (top or {}).get("version")
+    if (top or {}).get("name") != "foil-agent" or not isinstance(v, str) or not v:
+        problems.append("foil-agent: sbom.cdx.json has no metadata.component foil-agent with a version")
+        return None
+    return h
+
+
 def license_names(c):
     n = []
     for l in c.get("licenses", []):
@@ -169,12 +253,15 @@ def license_names(c):
 
 
 def main():
+    if sys.argv[1:] == ["--selftest"]:
+        sys.exit(selftest())
     if len(sys.argv) < 3:
         sys.exit(__doc__)
     root, outs = sys.argv[1], sys.argv[2:]
     problems = []
     osr = os_release(root)
     deb = debian_components(root, problems)
+    boot_efi(root, deb, problems)
     origins = upstream_origins(root)
     for c in deb:
         props = {p["name"] for p in c["properties"]}
@@ -193,9 +280,12 @@ def main():
                 problems.append("dpkg %s %s: no copyright file and no recorded licence" % (c["name"], c["version"]))
     frag, prov = fragment_components(root, problems)
     agent, agent_top = agent_components(root)
+    agent_hash = agent_binary(root, agent_top, problems)
     comps = deb + frag
     if agent_top:
         t = {k: v for k, v in agent_top.items() if k in ("type", "name", "version", "purl", "licenses")}
+        if agent_hash:   # before the serial number is derived from the components
+            t["hashes"] = [{"alg": "SHA-256", "content": agent_hash}]
         t.setdefault("properties", []).append({"name": "foilbird:source", "value": "/usr/share/foil-agent/sbom.cdx.json"})
         comps.append(t)
     comps += agent
@@ -243,6 +333,15 @@ def main():
             lines.append("  from: %s" % r["url"])
         if props.get("foilbird:redistribution") == "not-published":
             lines.append("  " + NVIDIA_MARK)
+        if props.get("foilbird:modified-from"):
+            pl = c.get("properties", [])
+            lines.append("  modified: %s with the patches %s (LGPL-2.1-or-later: the patches and the Debian source are"
+                         " the source of the modified files)" % (props["foilbird:modified-from"],
+                         ", ".join(p["value"] for p in pl if p["name"] == "foilbird:patch")))
+            lines.append("  Debian source: %s (snapshot.debian.org)" % ", ".join(
+                p["value"].split()[0] for p in pl if p["name"] == "foilbird:debian-source-file"))
+        if props.get("foilbird:diverted-by"):
+            lines.append("  not shipped from this package: %s" % props["foilbird:diverted-by"])
     notices = "\n".join(lines) + "\n"
 
     for d in outs:
@@ -255,10 +354,149 @@ def main():
     nv = sum(1 for c in uniq if any(p["value"] == "not-published" for p in c.get("properties", [])))
     print("image-sbom: %d components (dpkg %d, other %d, agent crates %d), NVIDIA-marked %d, without machine-readable licence %d"
           % (len(uniq), len(deb), len(frag), len(agent), nv, len(unlicensed)))
+    if agent_hash:
+        print("image-sbom: foil-agent %s sha256 %s" % (agent_top["version"], agent_hash))
     for p in problems:
         print("image-sbom: ERROR " + p)
     if problems:
         sys.exit(1)
+
+
+# ---- selftest ---------------------------------------------------------------------------------------------------------
+def _write(root, rel, data):
+    p = os.path.join(root, rel)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "wb") as f:
+        f.write(data if isinstance(data, bytes) else data.encode())
+
+
+def _fixture(tmp, name, binary=b"foil-agent build 1\n", sums="ok", cdx=True, version="0.1.0"):
+    """a minimal image root: one dpkg package with a DEP-5 copyright, os-release, and the agent as the build stages it"""
+    r = os.path.join(tmp, name)
+    _write(r, "usr/lib/os-release", "ID=foilbird\nID_LIKE=debian\nIMAGE_ID=foilbird\nIMAGE_VERSION=1\n")
+    _write(r, "usr/lib/foilbird/dpkg/status", "Package: base-files\nStatus: install ok installed\nVersion: 13\n"
+           "Architecture: amd64\n\n")
+    _write(r, "usr/share/doc/base-files/copyright", "Format: copyright-format/1.0\n"
+           "\nFiles: *\nLicense: GPL-2+\n")
+    h = hashlib.sha256(binary or b"").hexdigest()
+    if binary is not None:
+        _write(r, AGENT_BIN, binary)
+    if sums == "ok":
+        sums = "%s  foil-agent\n" % h
+    if sums is not None:
+        _write(r, AGENT_SUMS, sums)
+    if cdx:
+        top = {"type": "application", "name": "foil-agent", "purl": "pkg:cargo/foil-agent@0.1.0",
+               "licenses": [{"expression": "Apache-2.0"}]}
+        if version is not None:
+            top["version"] = version
+        _write(r, AGENT_CDX, json.dumps({"metadata": {"component": top}, "components": []}))
+    return r, h
+
+
+def selftest():
+    me = os.path.abspath(__file__)
+    env = {k: v for k, v in os.environ.items() if k != "SOURCE_DATE_EPOCH"}   # no timestamp: the same root, the same SBOM
+    res = []
+
+    def run(tmp, root, out):
+        p = subprocess.run([sys.executable, "-I", me, root, os.path.join(tmp, out)], cwd=tmp, env=env,
+                           capture_output=True, text=True)
+        so = p.stdout.splitlines()
+        errs = [l[len("image-sbom: ERROR "):] for l in so if l.startswith("image-sbom: ERROR ")]
+        lines = [l for l in so if l.startswith("image-sbom: foil-agent ")]
+        bom = {}
+        f = os.path.join(tmp, out, "foilbird-sbom.cdx.json")
+        if os.path.isfile(f):
+            with open(f) as fh:
+                bom = json.load(fh)
+        agents = [c for c in bom.get("components", []) if c.get("name") == "foil-agent"]
+        return p.returncode, errs, agents, lines, bom.get("serialNumber")
+
+    def cell(name, got, want):
+        res.append(got == want)
+        print("cell %s: %s got=%r want=%r" % (name, "ok" if got == want else "FAIL", got, want))
+
+    def fail_cell(tmp, name, root, want):
+        rc, errs, agents, lines, _ = run(tmp, root, name + ".out")
+        cell(name, (rc, errs, any("hashes" in a for a in agents), lines), (1, want, False, []))
+
+    B = "foil-agent: /usr/bin/foil-agent missing or not a regular file"
+    S = "foil-agent: /usr/share/foil-agent/SHA256SUMS missing or not a regular file"
+    C = "foil-agent: /usr/share/foil-agent/sbom.cdx.json missing or not a regular file"
+
+    def lines_msg(n, m):
+        return 'foil-agent: /usr/share/foil-agent/SHA256SUMS has %d line(s) "<hex>  foil-agent" and %d other line(s) ' \
+               '(want 1 and 0)' % (n, m)
+
+    tmp = tempfile.mkdtemp(prefix="image-sbom-selftest-")
+    try:
+        r, h = _fixture(tmp, "ok")
+        a = run(tmp, r, "ok.out1")
+        b = run(tmp, r, "ok.out2")
+        cell("ok", (a[0], a[1], [(c.get("version"), c.get("hashes")) for c in a[2]], a[3], b[4] == a[4] and a[4] is not None),
+             (0, [], [("0.1.0", [{"alg": "SHA-256", "content": h}])], ["image-sbom: foil-agent 0.1.0 sha256 " + h], True))
+
+        hx = hashlib.sha256(b"another binary\n").hexdigest()
+        r, h = _fixture(tmp, "sums-mismatch", sums="%s  foil-agent\n" % hx)
+        fail_cell(tmp, "sums-mismatch", r, ["foil-agent: SHA256SUMS %s != sha256(/usr/bin/foil-agent) %s" % (hx, h)])
+
+        r, _ = _fixture(tmp, "sums-missing", sums=None)
+        fail_cell(tmp, "sums-missing", r, [S])
+
+        h = hashlib.sha256(b"foil-agent build 1\n").hexdigest()
+        r, _ = _fixture(tmp, "sums-two-lines", sums="%s  foil-agent\n%s  foil-agent\n" % (h, h))
+        fail_cell(tmp, "sums-two-lines", r, [lines_msg(2, 0)])
+
+        r, _ = _fixture(tmp, "sums-extra-line", sums="%s  foil-agent\n%s  foilctl\n" % (h, hx))
+        fail_cell(tmp, "sums-extra-line", r, [lines_msg(1, 1)])
+
+        r, _ = _fixture(tmp, "sums-binary-mode", sums="%s *foil-agent\n" % h)
+        fail_cell(tmp, "sums-binary-mode", r, [lines_msg(0, 1)])
+
+        r, _ = _fixture(tmp, "bin-symlink")   # the link's target is a regular file with the right sha256
+        os.rename(os.path.join(r, AGENT_BIN), os.path.join(r, AGENT_BIN + ".real"))
+        os.symlink("foil-agent.real", os.path.join(r, AGENT_BIN))
+        fail_cell(tmp, "bin-symlink", r, [B])
+
+        r, _ = _fixture(tmp, "sums-symlink")
+        os.rename(os.path.join(r, AGENT_SUMS), os.path.join(r, AGENT_SUMS + ".real"))
+        os.symlink("SHA256SUMS.real", os.path.join(r, AGENT_SUMS))
+        fail_cell(tmp, "sums-symlink", r, [S])
+
+        r, _ = _fixture(tmp, "sums-parent-link")   # usr/share/foil-agent -> a directory outside the root, files correct
+        d = os.path.join(r, "usr/share/foil-agent")
+        os.rename(d, os.path.join(tmp, "outside-foil-agent"))
+        os.symlink(os.path.join(tmp, "outside-foil-agent"), d)
+        fail_cell(tmp, "sums-parent-link", r, [S, C])
+
+        r, _ = _fixture(tmp, "sums-crlf", sums="%s  foil-agent\r\n" % h)
+        fail_cell(tmp, "sums-crlf", r, [lines_msg(0, 1)])
+
+        r, _ = _fixture(tmp, "bin-missing", binary=None)
+        fail_cell(tmp, "bin-missing", r, [B])
+
+        r, _ = _fixture(tmp, "cdx-missing", cdx=False)
+        fail_cell(tmp, "cdx-missing", r, [C])
+
+        r, _ = _fixture(tmp, "no-version", version=None)
+        fail_cell(tmp, "no-version", r, ["foil-agent: sbom.cdx.json has no metadata.component foil-agent with a version"])
+
+        ra, ha = _fixture(tmp, "two-a", binary=b"foil-agent build A\n")
+        rb, hb = _fixture(tmp, "two-b", binary=b"foil-agent build B\n")
+        a, b = run(tmp, ra, "two-a.out"), run(tmp, rb, "two-b.out")
+        ga = [c.get("hashes") for c in a[2]]
+        gb = [c.get("hashes") for c in b[2]]
+        cell("two-binaries", (a[0], a[1], ga, b[0], b[1], gb, ga != gb, a[4] != b[4] and None not in (a[4], b[4])),
+             (0, [], [[{"alg": "SHA-256", "content": ha}]], 0, [], [[{"alg": "SHA-256", "content": hb}]], True, True))
+
+        r, _ = _fixture(tmp, "no-agent", binary=None, sums=None, cdx=False)
+        fail_cell(tmp, "no-agent", r, [B, S, C])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    n = sum(res)
+    print("IMAGE-SBOM SELFTEST %s %d/%d" % ("PASS" if n == len(res) and res else "FAIL", n, len(res)))
+    return 0 if n == len(res) and res else 1
 
 
 if __name__ == "__main__":

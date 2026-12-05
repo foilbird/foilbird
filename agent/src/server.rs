@@ -19,6 +19,25 @@ use tonic::{Request, Response, Status};
 /// sha256 of the agent's binary, read once at start (`run`); GetInfo.agent_sha256.
 static AGENT_SHA256: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
+/// Diagnostics-only mode (`serve --no-var`, foil-agent-novar.service): /var is not mounted.
+static NO_VAR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set once at start by `serve --no-var`.
+pub fn set_no_var() {
+    NO_VAR.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Without /var only GetInfo, GetHealth, ReadJournal, ReadKernelLog and Reboot are served; every other RPC is refused
+/// after authorization. Nothing is repaired automatically; the operator reboots or reinstalls the node.
+fn no_var_refused() -> Result<(), Status> {
+    if NO_VAR.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(Status::failed_precondition(
+            "/var is not mounted: this node serves diagnostics only (GetInfo, GetHealth, ReadJournal, ReadKernelLog, Reboot)",
+        ));
+    }
+    Ok(())
+}
+
 pub struct State {
     pub generation: u64,
     pub config: Option<pb::NodeConfig>,
@@ -34,7 +53,8 @@ pub struct Agent {
     pub stager: Arc<update::Stager>,
     /// Rollback detected at start (or persisted from an earlier start).
     pub rollback: Arc<Mutex<Option<pb::RollbackInfo>>>,
-    /// The operator operation in flight (Rollback, RaiseMinVersion), detached from the RPC that started it.
+    /// The operator operation in flight (Rollback, RaiseMinVersion, PostSecureBootUpdate), detached from the RPC that
+    /// started it.
     pub ops: Arc<Ops>,
 }
 
@@ -53,6 +73,7 @@ fn unix_now() -> i64 {
 pub enum OpOk {
     Rollback(pb::RollbackResponse),
     Raise(pb::RaiseMinVersionResponse),
+    Post(pb::PostSecureBootUpdateResponse),
 }
 pub type OpResult = Result<OpOk, (tonic::Code, String)>;
 
@@ -231,6 +252,8 @@ impl update::Platform for LivePlatform {
     /// `foil-var-epoch@<op>-<v>.service` (an image unit): instance escaped like the
     /// installer's (the unit unescapes with %I and maps "/" back to "-"); the
     /// result file is /run/foilbird/var-epoch/<op>-<v>.result with the raw version.
+    /// For dbx / db <v> is the payload's sha256 (hex: escaping leaves it as it is),
+    /// the same name foil-var-epoch writes (RESDIR/<op>-<sha256>.result).
     async fn var_epoch(&self, op: &str, version: &str) -> update::KeyOutcome {
         let unit = format!("foil-var-epoch@{op}-{}.service", update::systemd_escape(version));
         let file = std::path::Path::new(VAR_EPOCH_RESULTS).join(format!("{op}-{version}.result"));
@@ -261,6 +284,24 @@ impl update::Platform for LivePlatform {
     }
     async fn reboot(&self) -> Result<(), String> {
         let c = zbus::Connection::system().await.map_err(|e| e.to_string())?;
+        if NO_VAR.load(std::sync::atomic::Ordering::Relaxed) {
+            // Without /var logind cannot start: systemd-logind has StateDirectory= (an implicit
+            // RequiresMountsFor=/var/lib/systemd/linger), its D-Bus activation would start var.mount and foil-var-unlock
+            // again and time out after 25 s. The orderly shutdown of PID1 instead, as systemctl does without logind:
+            // reboot.target stops the units and unmounts (not reboot(2) past PID1). No kubelet runs here, so no
+            // logind inhibitor is bypassed.
+            c.call_method(
+                Some("org.freedesktop.systemd1"),
+                "/org/freedesktop/systemd1",
+                Some("org.freedesktop.systemd1.Manager"),
+                "StartUnit",
+                &("reboot.target", "replace-irreversibly"),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        // logind: honours the inhibitor locks (kubelet's graceful node shutdown)
         c.call_method(Some("org.freedesktop.login1"), "/org/freedesktop/login1", Some("org.freedesktop.login1.Manager"), "Reboot", &(false,))
             .await
             .map_err(|e| e.to_string())?;
@@ -444,11 +485,13 @@ impl NodeAgent for Agent {
             overall: system::overall(&checks) as i32,
             checks,
             boot: Some(self.boot_state().await),
+            var_protection: Some(system::var_protection_records(std::path::Path::new("/"))),
         }))
     }
 
     async fn get_config(&self, req: Request<pb::GetConfigRequest>) -> Result<Response<pb::GetConfigResponse>, Status> {
         authz::caller(&req)?;
+        no_var_refused()?;
         let s = self.state.lock().await;
         Ok(Response::new(pb::GetConfigResponse {
             generation: s.generation,
@@ -462,6 +505,7 @@ impl NodeAgent for Agent {
         req: Request<pb::ValidateConfigRequest>,
     ) -> Result<Response<pb::ValidateConfigResponse>, Status> {
         authz::caller(&req)?;
+        no_var_refused()?;
         let c = req.into_inner().config.ok_or_else(|| Status::invalid_argument("config required"))?;
         // as ApplyConfig: against the configuration in force (the init in force, K13b)
         let errors = config::validate_in_force(&c, self.state.lock().await.config.as_ref());
@@ -470,6 +514,7 @@ impl NodeAgent for Agent {
 
     async fn apply_config(&self, req: Request<pb::ApplyConfigRequest>) -> Result<Response<pb::ApplyConfigResponse>, Status> {
         let caller = authz::caller(&req)?;
+        no_var_refused()?;
         let r = req.into_inner();
         let c = r.config.ok_or_else(|| Status::invalid_argument("config required"))?;
         let mut s = self.state.lock().await;
@@ -533,10 +578,16 @@ impl NodeAgent for Agent {
 
     async fn stage_update(&self, req: Request<pb::StageUpdateRequest>) -> Result<Response<pb::StageUpdateResponse>, Status> {
         authz::caller(&req)?;
+        no_var_refused()?;
         let v = req.into_inner().target.map(|v| v.image_version).unwrap_or_default();
         if let Some(op) = self.ops.running().await {
             return Err(Status::failed_precondition(format!("a {op} is running")));
         }
+        // an open dbx update first: nothing is staged while one is open
+        self.stager.dbx_gate().await.map_err(|e| match e {
+            update::PostRefusal::Precondition(d) | update::PostRefusal::Invalid(d) => Status::failed_precondition(d),
+            update::PostRefusal::Failed(d) => Status::failed_precondition(format!("dbx gate: {d}")),
+        })?;
         if let Some(rb) = self.rollback.lock().await.as_ref() {
             if rb.from.as_ref().map(|f| f.image_version.as_str()) == Some(v.as_str()) {
                 tracing::warn!(target: "audit", version = ?v, "stage-update refused: rolled back on this node");
@@ -559,6 +610,7 @@ impl NodeAgent for Agent {
         req: Request<pb::GetUpdateStatusRequest>,
     ) -> Result<Response<pb::GetUpdateStatusResponse>, Status> {
         authz::caller(&req)?;
+        no_var_refused()?;
         let p = &self.stager.policy;
         let stage = self.stager.state.lock().await.stage.clone();
         Ok(Response::new(pb::GetUpdateStatusResponse {
@@ -578,6 +630,7 @@ impl NodeAgent for Agent {
         req: Request<pb::RaiseMinVersionRequest>,
     ) -> Result<Response<pb::RaiseMinVersionResponse>, Status> {
         let caller = authz::caller(&req)?;
+        no_var_refused()?;
         let want = req.into_inner().expect_booted.map(|v| v.image_version).unwrap_or_default();
         // rpc-cancel: the raise (its unit) runs to its end without this call; the same call meanwhile waits for it
         let stager = self.stager.clone();
@@ -617,8 +670,65 @@ impl NodeAgent for Agent {
         }
     }
 
+    async fn post_secure_boot_update(
+        &self,
+        req: Request<pb::PostSecureBootUpdateRequest>,
+    ) -> Result<Response<pb::PostSecureBootUpdateResponse>, Status> {
+        let caller = authz::caller(&req)?;
+        no_var_refused()?;
+        let q = req.into_inner();
+        let want = q.expect_booted.map(|v| v.image_version).unwrap_or_default();
+        let (variable, sha, reason) = (q.variable, q.payload_sha256, q.reason);
+        let (cn, roles, obo) = (caller.common_name.clone(), caller.roles(), caller.on_behalf_of.clone().unwrap_or_else(|| "-".into()));
+        let audit = |result: &str, detail: &str| {
+            tracing::warn!(
+                target: "audit",
+                caller_cn = ?cn,
+                roles = ?roles,
+                on_behalf_of = ?obo,
+                expect_booted = ?crate::text::prefix(&want, 64),
+                variable = ?update::post_op(variable),
+                payload_sha256 = ?crate::text::prefix(&sha, 64),
+                reason = ?crate::text::prefix(&reason, 256),
+                result,
+                detail = ?detail,
+                "post-secure-boot-update"
+            )
+        };
+        // the shape first: nothing started, no operation slot taken
+        if let Err(d) = update::post_args(variable, &sha, &reason) {
+            audit("invalid", &d);
+            return Err(Status::invalid_argument(d));
+        }
+        let stager = self.stager.clone();
+        let (v, s2, r2) = (want.clone(), sha.clone(), reason.clone());
+        let res = self
+            .ops
+            .run("post-secure-boot-update", &want, async move {
+                match stager.post_secure_boot(&v, variable, &s2, &r2).await {
+                    Ok(op) => Ok(OpOk::Post(pb::PostSecureBootUpdateResponse { post: Some(op) })),
+                    Err(update::PostRefusal::Invalid(d)) => Err((tonic::Code::InvalidArgument, d)),
+                    Err(update::PostRefusal::Precondition(d)) => Err((tonic::Code::FailedPrecondition, d)),
+                    Err(update::PostRefusal::Failed(d)) => Err((tonic::Code::Internal, format!("post failed: {d}"))),
+                }
+            })
+            .await;
+        match res {
+            Ok(OpOk::Post(x)) => {
+                audit("ok", x.post.as_ref().map(|o| o.detail.as_str()).unwrap_or(""));
+                Ok(Response::new(x))
+            }
+            Ok(_) => Err(Status::internal("post-secure-boot-update: unexpected result")),
+            Err(e) => {
+                audit("refused", e.message());
+                Err(e)
+            }
+        }
+    }
+
     async fn list_units(&self, req: Request<pb::ListUnitsRequest>) -> Result<Response<pb::ListUnitsResponse>, Status> {
         authz::caller(&req)?;
+        no_var_refused()?;
         let q = req.into_inner();
         let (failed_only, profile_only) = (q.failed_only, q.profile_only);
         type Row = (String, String, String, String, String, String, zbus::OwnedObjectPath, u32, String, zbus::OwnedObjectPath);
@@ -677,6 +787,7 @@ impl NodeAgent for Agent {
         req: Request<pb::CollectDiagnosticsRequest>,
     ) -> Result<Response<pb::CollectDiagnosticsResponse>, Status> {
         let caller = authz::caller(&req)?;
+        no_var_refused()?;
         let r = req.into_inner();
         let limit = match r.max_entries {
             0 => DUMP_DEFAULT_ENTRIES,
@@ -708,6 +819,7 @@ impl NodeAgent for Agent {
 
     async fn rollback(&self, req: Request<pb::RollbackRequest>) -> Result<Response<pb::RollbackResponse>, Status> {
         let caller = authz::caller(&req)?;
+        no_var_refused()?;
         let r = req.into_inner();
         let want = r.expect_booted.map(|v| v.image_version).unwrap_or_default();
         let mut reason = r.reason.replace(['\n', '\r'], " ");
@@ -760,23 +872,15 @@ impl NodeAgent for Agent {
         if let Err(e) = check {
             return Err(refuse(format!("previous release {prev}: {}: {e}", uki.display())));
         }
-        // the floor is FOILBIRD_MIN_VERSION of the booted release and may lag behind the wiped epochs;
-        // the previous release must have a live /var key slot for its epoch (Rollback cannot enroll one)
+        // the floor is FOILBIRD_MIN_VERSION of the booted release and may lag behind the wiped epochs: the previous
+        // release must open /var with a token of ours on the LUKS2 header (this boot's report), as StageUpdate checks it
         let guard = {
             let (uki, p, what) = (uki.clone(), p.clone(), format!("previous release {prev}"));
-            tokio::task::spawn_blocking(move || {
-                p.epoch_guard(&what, false, || std::fs::read(&uki).map_err(|e| e.to_string()).and_then(|d| rollback::uki_epoch(&d)))
-            })
-            .await
-            .map_err(|e| Status::internal(e.to_string()))?
+            tokio::task::spawn_blocking(move || p.header_check(&what, &uki)).await.map_err(|e| Status::internal(e.to_string()))?
         };
         let warning = match guard {
-            update::EpochGuard::Pass => String::new(),
-            update::EpochGuard::Refuse(d) => return Err(refuse(d)),
-            update::EpochGuard::Unchecked(d) => {
-                tracing::warn!(target: "audit", caller_cn = ?caller.common_name, expect_booted = ?crate::text::prefix(&want, 64), to = ?prev, warning = ?d, "rollback: var-epoch guard");
-                d
-            }
+            update::HeaderGuard::Pass(_) => String::new(),
+            update::HeaderGuard::Refuse(_, d) => return Err(refuse(d)),
         };
         let missing = rollback::missing_partitions(&self.paths.sys_block, &prev);
         if !missing.is_empty() {

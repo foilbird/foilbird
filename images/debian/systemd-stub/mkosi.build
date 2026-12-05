@@ -1,0 +1,218 @@
+#!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
+# Build overlay only: unpack the Debian systemd source (source/, staged and verified by build.sh), add the patch set
+# (patches/: series and the files it names), give the package the version foil_version of BASE in a changelog entry
+# dated as the Debian one it follows, build the architecture-dependent packages and keep systemd-boot-efi and
+# systemd-boot in out/ (the build source out, $SRC/out). SOURCE_DATE_EPOCH is that changelog date (dpkg-buildpackage takes it from the changelog),
+# not the commit time, so the packages do not change with every commit of the tree.
+# FOIL_STUB_MODE (build.sh: mkosi -E): full (default) = dpkg-buildpackage of the whole source, keeps the two Debian
+# packages, the reference built once per systemd version on the stand; efi = the same configure (debian/rules
+# override_dh_auto_configure with the environment dpkg-buildpackage sets), ninja (inside make with debian/rules, as
+# dh_auto_build) only linuxx64.efi.stub and systemd-bootx64.efi, packaged as foilbird-boot-efi (boot-efi/package.sh) - the CI build; its two files must equal the
+# reference byte for byte. After them the efi mode builds systemd-sbsign of the same tree and writes it in the installed
+# form (as meson install and dh_strip of the full build) to out/sbsign/, the signing tool of the image and the recovery
+# UKI. The full mode also keeps systemd-repart (the package of systemd-sbsign) in out/, the reference of that file.
+set -euo pipefail
+if [ -z "${FOIL_IN_CHROOT:-}" ]; then
+  exec mkosi-chroot env FOIL_IN_CHROOT=1 FOIL_STUB_MODE="${FOIL_STUB_MODE:-full}" SRC="$CHROOT_SRCDIR" OUT="$CHROOT_SRCDIR/out" "$CHROOT_SCRIPT" "$@"
+fi
+: "${SRC:?}"; : "${OUT:?}"
+mode=${FOIL_STUB_MODE:-full}
+case $mode in full|efi) ;; *) echo "mkosi.build: FOIL_STUB_MODE $mode is not full or efi" >&2; exit 1 ;; esac
+echo "mkosi.build: mode $mode"
+profiles="nocheck noinsttest nodoc pkg.systemd.nobpf"
+base=$SRC/patches/BASE
+val() { sed -n "s/^$1=//p" "$base"; }
+version=$(val version); foil=$(val foil_version)
+dsc=$(sed -n 's/^dsc=\([^ ]*\) .*/\1/p' "$base")
+: "${version:?}"; : "${foil:?}"; : "${dsc:?}"
+w=$(mktemp -d /var/tmp/systemd-stub.XXXXXX)
+cp "$SRC"/source/* "$w/"
+cd "$w"
+# dpkg-source checks the sizes and hashes the .dsc lists for the tarballs (the .dsc itself is checked against BASE by
+# build.sh); there is no keyring for the maintainer signature here, BASE is the anchor
+dpkg-source -x "$dsc" src
+cd src
+[ "$(dpkg-parsechangelog -S Version)" = "$version" ] || { echo "mkosi.build: unpacked version is not $version" >&2; exit 1; }
+[ ! -s debian/patches/series ] || { echo "mkosi.build: the Debian source carries patches: review them before adding ours" >&2; exit 1; }
+mkdir -p debian/patches
+: > debian/patches/series
+while read -r p; do
+  case $p in ''|'#'*) continue ;; */*|.*) echo "mkosi.build: series entry $p not allowed" >&2; exit 1 ;; esac
+  cp "$SRC/patches/$p" debian/patches/
+  echo "$p" >> debian/patches/series
+done < "$SRC/patches/series"
+[ -s debian/patches/series ] || { echo "mkosi.build: empty series" >&2; exit 1; }
+# a 3.0 (quilt) source: the series is applied here, explicitly, and checked before the build (dpkg-buildpackage would
+# apply it in its own --before-build and unapply it again in --after-build, so the source after the build says nothing)
+grep -qx '3.0 (quilt)' debian/source/format || { echo "mkosi.build: source format is not 3.0 (quilt)" >&2; exit 1; }
+dpkg-source --before-build . 2>&1 | tee "$w/before-build.log"
+# witness 1, fail-closed: our call applied every patch of the series exactly once
+while read -r p; do
+  case $p in ''|'#'*) continue ;; esac
+  a=$(grep -c -x -F "dpkg-source: info: applying $p" "$w/before-build.log" || true)
+  [ "$a" = 1 ] || { echo "mkosi.build: dpkg-source --before-build applied $p $a times, not once" >&2; exit 1; }
+  echo "mkosi.build: before-build: applying $p (once)"
+done < debian/patches/series
+# witness 2, fail-closed before the build: the marker comment of each of the three patched places
+k=$(grep -c -F 'Under Secure Boot accept no boot input the signed UKI does not cover' src/boot/stub.c || true)
+[ "$k" = 3 ] || { echo "mkosi.build: src/boot/stub.c carries $k of 3 patched places before the build" >&2; exit 1; }
+k=$(grep -c -F 'Signing time from SOURCE_DATE_EPOCH' src/sbsign/sbsign.c || true)
+[ "$k" = 1 ] || { echo "mkosi.build: src/sbsign/sbsign.c carries $k of 1 patched place before the build" >&2; exit 1; }
+cmp -s debian/patches/series .pc/applied-patches || { echo "mkosi.build: applied patches differ from the series" >&2; exit 1; }
+echo "mkosi.build: applied = series: $(tr '\n' ' ' < .pc/applied-patches)"
+date=$(dpkg-parsechangelog -S Date)
+{ printf 'systemd (%s) trixie; urgency=medium\n\n' "$foil"
+  printf '  * Patched systemd-stub, see debian/patches (%s).\n\n' "$(tr '\n' ' ' < debian/patches/series | sed 's/ $//')"
+  printf ' -- The Foilbird Authors <noreply@foilbird.invalid>  %s\n\n' "$date"
+  cat debian/changelog; } > debian/changelog.new
+mv debian/changelog.new debian/changelog
+sde_mkosi=${SOURCE_DATE_EPOCH:-unset}
+unset SOURCE_DATE_EPOCH
+export DEB_BUILD_PROFILES="$profiles" DEB_BUILD_OPTIONS="nocheck nodoc"
+dpkg-checkbuilddeps -P"${profiles// /,}"
+# the build root that compiles the packages and systemd-sbsign (whose sha256 is pinned): the versions that decide its
+# bytes, so that two hosts' builds of it can be compared line by line
+for p in gcc-14 binutils libc6-dev libssl-dev meson ninja-build debhelper dh-package-notes dpkg-dev python3.13; do
+  v=$(dpkg-query -W -f='${Version}' "$p" 2>/dev/null || true)
+  echo "mkosi.build: build root: $p ${v:-<not installed>}"
+done
+echo "mkosi.build: build env: DEB_BUILD_PROFILES=$DEB_BUILD_PROFILES DEB_BUILD_OPTIONS=$DEB_BUILD_OPTIONS"
+if [ "$mode" = efi ]; then
+  # SOURCE_DATE_EPOCH from the changelog (the +foil1 entry carries the date of the Debian one), as dpkg-buildpackage.
+  # The build flags are NOT set here: debian/rules computes them as in the full build,
+  # dh_auto_configure asks dpkg-buildflags with DEB_BUILD_MAINT_OPTIONS = optimize=+lto hardening=+pie (debian/rules:57),
+  # and debhelper keeps flags that are already in the environment, which is how an exported CFLAGS lost -flto. The
+  # architecture variables come to debian/rules from /usr/share/dpkg/default.mk (debian/rules:8); dpkg-architecture
+  # here only names the build directory of this script.
+  sde_pkg=$(dpkg-parsechangelog -S Timestamp)
+  if [ "$sde_pkg" = "$sde_mkosi" ]; then s=SAME; else s="DIFF (expected: the package takes the changelog date, as dpkg-buildpackage of the full build)"; fi
+  echo "mkosi.build: sde mkosi (--sde) $sde_mkosi; sde package (changelog) $sde_pkg; $s"
+  export SOURCE_DATE_EPOCH=$sde_pkg
+  # the names dpkg-buildflags knows (CFLAGS, CPPFLAGS, LDFLAGS, ...), not MAKEFLAGS/MFLAGS
+  f=; for v in $(dpkg-buildflags --list); do [ -z "${!v+x}" ] || f="$f $v"; done
+  [ -z "$f" ] || { echo "mkosi.build: build flags in the environment before configure:$f" >&2; exit 1; }
+  b=obj-$(dpkg-architecture -qDEB_HOST_GNU_TYPE)
+  debian/rules override_dh_auto_configure 2>&1 | tee "$w/configure.log"
+  [ -f "$b/build.ninja" ] || { echo "mkosi.build: no $b/build.ninja after configure" >&2; exit 1; }
+  # the flags as the build sees them: the compile command of stub.c of the stub (compile_commands.json, one entry) and
+  # the meson options that carry CFLAGS/CPPFLAGS/LDFLAGS; the probe compares the command with the full build's flags
+  python3 -I -c 'import json, sys
+c = [e for e in json.load(open(sys.argv[1])) if e.get("output", "").endswith("linuxx64.elf.stub.p/stub.c.o")]
+if len(c) != 1: sys.exit("mkosi.build: %d compile entries for linuxx64.elf.stub.p/stub.c.o" % len(c))
+print("mkosi.build: stub.c compile: " + c[0]["command"])' "$b/compile_commands.json"
+  meson introspect "$b" --buildoptions | python3 -I -c 'import json, sys
+for o in json.load(sys.stdin):
+    if o["name"] in ("c_args", "c_link_args", "b_lto", "b_lto_mode", "b_pie", "buildtype", "optimization", "debug"):
+        print("mkosi.build: meson option %s = %s" % (o["name"], o["value"]))'
+  # ninja runs inside make with debian/rules: the full build runs it in dh_auto_build
+  # under debian/rules, whose exports (package-notes.mk: DEB_VENDOR, DEB_SOURCE_PACKAGE_NAME/VERSION, DEBUGINFOD_URLS;
+  # default.mk: DEB_HOST_ARCH) the -specs of dh-package-notes reads at every link. --eval is read before debian/rules
+  # (GNU make 4.4.1 main.c, doc "--eval"), a recipe is expanded only when it runs (doc "Rule Definition": deferred), and
+  # a target with a recipe gets no implicit rule, so "%: dh $@" does not take these targets (remake.c try_implicit_rule
+  # only when cmds == 0). The build directory is the one of the full build: dh_auto_build runs
+  # "cd obj-$(DEB_HOST_GNU_TYPE) && LC_ALL=C.UTF-8 ninja", debian/rules itself defines no build directory variable.
+  ninja_cd='@cd obj-$(DEB_HOST_GNU_TYPE) && LC_ALL=C.UTF-8 ninja'
+  efi_t='src/boot/linuxx64.efi.stub src/boot/systemd-bootx64.efi'
+  envs='DEB_VENDOR DEB_SOURCE_PACKAGE_NAME DEB_SOURCE_PACKAGE_VERSION DEB_HOST_ARCH DEBUGINFOD_URLS LC_ALL TEMPLATE_EFI_ARCH DEB_BUILD_MAINT_OPTIONS PATH'
+  rmk() {
+    make -f debian/rules --no-print-directory \
+      --eval 'foil-efi-dir: ; @echo obj-$(DEB_HOST_GNU_TYPE)' \
+      --eval "foil-efi-env: ; @for v in $envs; do if printenv \$\$v > /dev/null; then echo \"\$\$v=\$\$(printenv \$\$v)\"; else echo \"\$\$v <unset>\"; fi; done" \
+      --eval "foil-efi-targets: ; $ninja_cd -t targets all" \
+      --eval "foil-efi-commands: ; $ninja_cd -t commands $efi_t" \
+      --eval "foil-efi-ninja: ; $ninja_cd $efi_t" \
+      "$@"
+  }
+  d=$(rmk foil-efi-dir)
+  [ "$d" = "$b" ] || { echo "mkosi.build: build directory of make $d is not $b" >&2; exit 1; }
+  echo "mkosi.build: build directory $d (make with debian/rules)"
+  # the environment ninja and cc get inside that make; the five variables of the specs must be set
+  rmk foil-efi-env > "$w/env.txt"
+  sed 's/^/mkosi.build: env: /' "$w/env.txt"
+  for v in DEB_VENDOR DEB_SOURCE_PACKAGE_NAME DEB_SOURCE_PACKAGE_VERSION DEB_HOST_ARCH DEBUGINFOD_URLS; do
+    grep -q "^$v=." "$w/env.txt" || { echo "mkosi.build: $v not set inside make with debian/rules (package-notes specs)" >&2; exit 1; }
+  done
+  # the two targets exist under these names in this build tree (plan (a) section 0), before anything is built
+  rmk foil-efi-targets > "$w/targets.txt"
+  t=$(grep -E '^src/boot/(linuxx64\.efi\.stub|systemd-bootx64\.efi): ' "$w/targets.txt" || true)
+  printf '%s\n' "$t" | sed 's/^/mkosi.build: target: /'
+  [ "$(grep -c . <<< "$t" || true)" = 2 ] || { echo "mkosi.build: ninja has not both targets src/boot/linuxx64.efi.stub, src/boot/systemd-bootx64.efi" >&2; exit 1; }
+  # every command of the chain of the two targets, before the build; the probe compares each with the full build
+  rmk foil-efi-commands > "$w/commands.txt"
+  echo "mkosi.build: $(grep -c . "$w/commands.txt" || true) commands in the chain of the two targets"
+  sed 's/^/mkosi.build: command: /' "$w/commands.txt"
+  rmk foil-efi-ninja 2>&1 | tee "$w/ninja.log"
+  n=$(grep -c '^\[[0-9]*/[0-9]*\] ' "$w/ninja.log" || true)
+  o=$(grep '^\[[0-9]*/[0-9]*\] ' "$w/ninja.log" | grep -v -F 'src/boot/' || true)
+  echo "mkosi.build: ninja ran $n steps, $(grep -c . <<< "$o" || true) of them outside src/boot/ (a line, not a stop):"
+  [ -z "$o" ] || printf '%s\n' "$o" | sed 's/^/mkosi.build:   outside: /'
+  grep '^\[[0-9]*/[0-9]*\] ' "$w/ninja.log" | sed 's/^/mkosi.build:   step: /'
+  # the notes of the two ELF images before elf2efi (.note.package from the specs), for the analysis of a byte difference
+  for f in linuxx64.elf.stub systemd-bootx64.elf; do
+    readelf -n "$b/src/boot/$f" > "$w/notes.txt"
+    sed "s|^|mkosi.build: readelf -n $f: |" "$w/notes.txt"
+  done
+  for f in linuxx64.efi.stub systemd-bootx64.efi; do
+    echo "mkosi.build: $b/src/boot/$f sha256 $(sha256sum < "$b/src/boot/$f" | cut -c1-64)"
+  done
+  sh "$SRC/boot-efi/package.sh" "$b/src/boot/linuxx64.efi.stub" "$b/src/boot/systemd-bootx64.efi" "$foil" "$version" \
+    debian/copyright "$SRC/patches" "$OUT/foilbird-boot-efi_${foil}_amd64.deb"
+  echo "mkosi.build: foilbird-boot-efi_${foil}_amd64.deb sha256 $(sha256sum < "$OUT/foilbird-boot-efi_${foil}_amd64.deb" | cut -c1-64)"
+  # systemd-sbsign of the same build tree, after the two EFI targets and their package (which therefore do not depend on
+  # it): one ninja target of that name
+  st=$(grep -E '^([^ :]*/)?systemd-sbsign: ' "$w/targets.txt" | cut -d: -f1 || true)
+  [ "$(grep -c . <<< "$st" || true)" = 1 ] || { echo "mkosi.build: not exactly one systemd-sbsign target: $st" >&2; exit 1; }
+  echo "mkosi.build: sbsign target: $st"
+  s0=$(date +%s)
+  make -f debian/rules --no-print-directory --eval "foil-sbsign-ninja: ; $ninja_cd $st" foil-sbsign-ninja 2>&1 | tee "$w/sbsign.log"
+  s1=$(date +%s)
+  echo "mkosi.build: sbsign ninja $((s1 - s0)) s, $(grep -c '^\[[0-9]*/[0-9]*\] ' "$w/sbsign.log" || true) steps"
+  [ -f "$b/$st" ] || { echo "mkosi.build: no $b/$st after ninja" >&2; exit 1; }
+  echo "mkosi.build: sbsign build-dir sha256 $(sha256sum < "$b/$st" | cut -c1-64)"
+  # the installed form: what meson install does for this target (copy, then its own RUNPATH rewrite with the target's
+  # install data: meson 1.7.0 minstall.py install_targets, depfixer.fix_rpath), then the strip of dh_strip as the full
+  # build runs it; not dwz and not the debug link (they need the other programs of the package and the .debug file)
+  mkdir -p "$OUT/sbsign"; rm -f "$OUT/sbsign/systemd-sbsign"
+  python3 -I - "$b" "$st" "$OUT/sbsign/systemd-sbsign" <<'EOF'
+import os, shutil, sys
+from mesonbuild import minstall
+from mesonbuild.scripts import depfixer
+bd, target, out = sys.argv[1:]
+d = minstall.load_install_data(os.path.join(bd, "meson-private", "install.dat"))
+want = os.path.normpath(os.path.join(bd, target))
+hits = [t for t in d.targets if os.path.normpath(os.path.join(bd, t.fname)) == want]
+if len(hits) != 1:
+    sys.exit("mkosi.build: %d install targets for %s" % (len(hits), target))
+t = hits[0]
+print("mkosi.build: sbsign install: %s -> %s, install_rpath %s, rpath_dirs_to_remove %s"
+      % (t.fname, t.outdir, t.install_rpath, " ".join(sorted(x.decode() for x in t.rpath_dirs_to_remove)) or "-"))
+shutil.copyfile(want, out)
+depfixer.fix_rpath(out, t.rpath_dirs_to_remove, t.install_rpath, os.path.join(d.prefix, t.outdir, os.path.basename(t.fname)),
+                   t.install_name_mappings, verbose=False)
+EOF
+  strip --remove-section=.comment --remove-section=.note "$OUT/sbsign/systemd-sbsign"
+  chmod 0755 "$OUT/sbsign/systemd-sbsign"; touch -d "@$SOURCE_DATE_EPOCH" "$OUT/sbsign/systemd-sbsign"
+  readelf -d "$OUT/sbsign/systemd-sbsign" | grep -E '\((NEEDED|RUNPATH|RPATH)\)' | sed 's/^ */mkosi.build: sbsign installed: /'
+  echo "mkosi.build: sbsign installed sha256 $(sha256sum < "$OUT/sbsign/systemd-sbsign" | cut -c1-64)"
+  exit 0
+fi
+dpkg-buildpackage -B -uc -us -P"${profiles// /,}" 2>&1 | tee "$w/dpkg-buildpackage.log"
+# witness 3, fail-closed, after the build: dpkg-buildpackage applied nothing itself (the patches were in place when it
+# built). Whether its --after-build unapplies them is dpkg-source's business, not checked; the source after the build
+# is not checked either. That the patch is in the binary is shown by the VM checks, not here.
+a=$(grep -c -F 'dpkg-source: info: applying ' "$w/dpkg-buildpackage.log" || true)
+[ "$a" = 0 ] || { echo "mkosi.build: dpkg-buildpackage applied $a patch(es) itself" >&2; exit 1; }
+echo "mkosi.build: dpkg-buildpackage applied no patch itself"
+cd "$w"
+n=0
+for p in systemd-boot-efi systemd-boot; do
+  f=$(ls -1 "${p}_${foil}_"*.deb)
+  cp "$f" "$OUT/"; n=$((n + 1))
+  echo "mkosi.build: $f sha256 $(sha256sum < "$f" | cut -c1-64)"
+done
+[ "$n" = 2 ] || exit 1
+# the package of systemd-sbsign, the reference of the efi mode's installed form
+f=$(ls -1 "systemd-repart_${foil}_"*.deb)
+cp "$f" "$OUT/"
+echo "mkosi.build: $f sha256 $(sha256sum < "$f" | cut -c1-64)"

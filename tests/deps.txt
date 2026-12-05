@@ -10,4 +10,7 @@ gnupg
 coreutils
 procps
 util-linux
+fdisk
 erofs-utils
+mtools
+tpm2-tools

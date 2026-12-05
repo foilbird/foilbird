@@ -1,6 +1,6 @@
 # A product image accepts only the TPM-bound LUKS2 /var: a var partition that holds ext4 is refused (udev,
 # 61-foil-var.rules: var-plain-refused instead of var-fs). Failing here fails var.mount at once (Requires=) instead of
-# after the device wait, and says why on the console and in the journal. Only a lab build that carries
+# after the device wait, and says why in the journal (the console gets the class and code from foil-var-report). Only a lab build that carries
 # /usr/lib/foilbird/lab-plain-var (tests/overlays/lab-plain-var) mounts a plain /var. docs/disk-encryption.md,
 # "Disks set up before /var encryption". No shell (profiles may have none).
 [Unit]
@@ -17,5 +17,5 @@ Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/bin/echo "foilbird: the var partition holds a plain ext4 file system; this image accepts only the TPM-bound LUKS2 /var, /var is not mounted (docs/disk-encryption.md)"
 ExecStart=/usr/bin/false
-StandardOutput=journal+console
-StandardError=journal+console
+StandardOutput=journal
+StandardError=journal
