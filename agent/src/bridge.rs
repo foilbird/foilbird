@@ -22,7 +22,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -268,7 +268,7 @@ pub fn failed_line(f: &Failed) -> String {
 
 /// Bridge files on the ESP, TLS files first.
 pub fn present(esp: &Path) -> Vec<&'static str> {
-    TLS_FILES.into_iter().chain(CONFIG_FILES).filter(|n| esp.join(n).exists()).collect()
+    TLS_FILES.into_iter().chain(CONFIG_FILES).filter(|n| fs::symlink_metadata(esp.join(n)).is_ok()).collect()
 }
 
 pub fn sha256_hex(b: &[u8]) -> String {
@@ -326,8 +326,14 @@ pub fn var_config_dir(paths: &Paths) -> Option<PathBuf> {
 
 fn read_capped(p: &Path, max: u64) -> io::Result<Vec<u8>> {
     use std::io::Read;
+    // O_NOFOLLOW rejects symlinks at the leaf; O_NONBLOCK prevents blocking on a FIFO
+    // before fstat (file.metadata()) rejects non-regular files without a TOCTOU window.
+    let file = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(p)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
     let mut b = Vec::new();
-    fs::File::open(p)?.take(max + 1).read_to_end(&mut b)?;
+    file.take(max + 1).read_to_end(&mut b)?;
     if b.len() as u64 > max {
         return Err(io::Error::other(format!("larger than {max} bytes")));
     }
@@ -356,7 +362,7 @@ fn remove(esp: &Path, names: &[&'static str]) -> io::Result<()> {
         }
     }
     config::sync_dir(esp)?;
-    match names.iter().find(|n| esp.join(n).exists()) {
+    match names.iter().find(|n| fs::symlink_metadata(esp.join(n)).is_ok()) {
         Some(n) => Err(io::Error::other(format!("{n} still on the ESP"))),
         None => Ok(()),
     }
@@ -850,5 +856,89 @@ mod tests {
         ] {
             assert_eq!(parse_marker(&bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn non_regular_and_symlink_bridge_files_refused() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        enum Kind {
+            SymlinkValid,
+            SymlinkBroken,
+            Directory,
+            Fifo,
+        }
+
+        for (i, (label, kind)) in [
+            ("symlink to valid file", Kind::SymlinkValid),
+            ("broken symlink", Kind::SymlinkBroken),
+            ("directory", Kind::Directory),
+            ("fifo", Kind::Fifo),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (d, p, files) = node(&format!("nonreg{i}"));
+            let target_name = config::NODE_HOSTNAME;
+            let orig = fs::read(p.esp_bridge.join(target_name)).unwrap();
+            fs::remove_file(p.esp_bridge.join(target_name)).unwrap();
+            let path = p.esp_bridge.join(target_name);
+            match kind {
+                Kind::SymlinkValid => {
+                    let real = d.join("real-hostname");
+                    fs::write(&real, &orig).unwrap();
+                    symlink(&real, &path).unwrap();
+                }
+                Kind::SymlinkBroken => {
+                    symlink(d.join("does-not-exist"), &path).unwrap();
+                }
+                Kind::Directory => {
+                    fs::create_dir(&path).unwrap();
+                }
+                Kind::Fifo => {
+                    let c = CString::new(path.as_os_str().as_bytes()).unwrap();
+                    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "{label}");
+                }
+            }
+            let mut seen = Vec::new();
+            let f = run(&p, true, &mut |s| {
+                seen.push(s);
+                Ok(())
+            })
+            .unwrap_err();
+            assert_eq!((f.step, f.class), (Step::Read, "bridge-unreadable"), "{label}: {}", f.detail);
+            assert!(seen.is_empty(), "{label}");
+            for x in [TLS_DIR, KEPT_DIR, CONSUMED] {
+                assert!(!p.foilbird_state.join(x).exists(), "{label}: {x}");
+            }
+            assert_eq!(on_esp(&p), names(&files), "{label}: ESP entry must remain detected and untouched");
+            let _ = fs::remove_dir_all(&d);
+        }
+
+        // Later boot with a valid marker: a symlink replacing a consumed file must not be read or unlinked.
+        let (d, p, files) = node("nonreg-later");
+        assert!(matches!(run_ok(&p), Outcome::Consumed(_)));
+        later_boot(&d);
+        put(&p, &files);
+        fs::remove_file(p.esp_bridge.join(config::NODE_HOSTNAME)).unwrap();
+        let real = d.join("real-hostname");
+        fs::write(&real, &files[3].1).unwrap();
+        symlink(&real, p.esp_bridge.join(config::NODE_HOSTNAME)).unwrap();
+        assert_eq!(run_ok(&p), Outcome::Kept(Mismatch::Differs));
+        assert_eq!(on_esp(&p), names(&files));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn read_capped_enforces_exact_limit_and_regular_files() {
+        let (d, _p, _files) = node("readcap");
+        let exact = d.join("exact");
+        fs::write(&exact, vec![b'a'; 16]).unwrap();
+        assert_eq!(read_capped(&exact, 16).unwrap().len(), 16);
+        let err = read_capped(&exact, 15).unwrap_err();
+        assert!(err.to_string().contains("larger than 15 bytes"), "{err}");
+        let _ = fs::remove_dir_all(&d);
     }
 }
